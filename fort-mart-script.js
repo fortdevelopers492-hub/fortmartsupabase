@@ -205,6 +205,42 @@ async function uploadAvatarToSupabaseStorage(fileOrBase64, filenamePrefix = 'ava
     }
 }
 
+async function uploadProductImageToSupabaseStorage(fileOrDataUrl, filenamePrefix = 'product') {
+    if (!fileOrDataUrl) return "";
+    const client = getSupabaseClient();
+    if (!client) return "";
+
+    let fileBody = fileOrDataUrl;
+    if (typeof fileOrDataUrl === 'string' && fileOrDataUrl.startsWith('data:')) {
+        const parts = fileOrDataUrl.split(';');
+        const contentType = parts[0].replace('data:', '') || 'image/jpeg';
+        const base64Part = parts.find(p => p.startsWith('base64,'));
+        const base64Data = base64Part ? base64Part.replace('base64,', '') : '';
+        const byteCharacters = atob(base64Data);
+        const byteArray = new Uint8Array(byteCharacters.length);
+        for (let i = 0; i < byteCharacters.length; i++) {
+            byteArray[i] = byteCharacters.charCodeAt(i);
+        }
+        fileBody = new Blob([byteArray], { type: contentType });
+    }
+
+    const filePath = `products/${filenamePrefix}_${Date.now()}.jpg`;
+    const { error: uploadError } = await client.storage
+        .from('product-images')
+        .upload(filePath, fileBody, { contentType: 'image/jpeg', upsert: true });
+
+    if (uploadError) {
+        console.error("Product image upload failed:", uploadError.message);
+        return "";
+    }
+
+    const { data: publicUrlData } = client.storage
+        .from('product-images')
+        .getPublicUrl(filePath);
+
+    return publicUrlData ? publicUrlData.publicUrl : "";
+}
+
 // Local Storage Baseline State Synchronization Functions
 /**
  * ------------------------------------------------------------------
@@ -263,30 +299,84 @@ async function loadPlatformDatabaseStateFromWebStorage() {
 
 // System Init Bootstrap Hooks Lifecycle Engine Activation Loop
 window.addEventListener("DOMContentLoaded", () => {
-    // 1. MUST LOAD CACHED COPIES FIRST
-    loadPlatformDatabaseStateFromWebStorage();
-    
-    // 2. INTERCEPT IMMEDIATELY (Move this up so it blocks unauthorized views instantly)
-    if (typeof triggerAuthenticationModalSequence === 'function') {
+    // 1. Initialize baseline local/session state immediately (instant UI)
+    if (typeof loadPlatformDatabaseStateFromWebStorage === "function") {
+        loadPlatformDatabaseStateFromWebStorage();
+    }
+
+    // 2. Handle authentication modals or session restoration right away
+    if (typeof triggerAuthenticationModalSequence === "function") {
         triggerAuthenticationModalSequence();
     }
 
-    // 3. RUN BACKGROUND LIFECYCLE CHECKS
-    if (typeof executeSystemicSubscriptionExpirationLifecycleCheck === 'function') {
-        executeSystemicSubscriptionExpirationLifecycleCheck();
-    }
-    
-    // 4. RUN RENDER LOOPS LAST (Only works on prepared data for authenticated states)
-    if (typeof renderMarketplaceProductsDisplayLoop === 'function') {
+    // 3. Render initial UI immediately so the screen never feels frozen
+    if (typeof renderMarketplaceProductsDisplayLoop === "function") {
         renderMarketplaceProductsDisplayLoop();
     }
-    if (typeof buildCategoryRibbonFilterInterfaceElements === 'function') {
+    if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+        renderAccountInventoryLedgerManagementDashboardGrid();
+    }
+    if (typeof buildCategoryRibbonFilterInterfaceElements === "function") {
         buildCategoryRibbonFilterInterfaceElements();
     }
-    if (typeof populateNetworkSuiteExtensionsDisplayView === 'function') {
-        populateNetworkSuiteExtensionsDisplayView();
+
+    // 4. Fetch Supabase data in the background without blocking the page
+    loadLeaderboardFromSupabase().then(() => {
+        // Re-render leaderboard & marketplace once cloud slots arrive
+        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+            renderMarketplaceProductsDisplayLoop();
+        }
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+            renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+    });
+
+    if (typeof loadAdminSlotFromSupabase === "function") {
+        loadAdminSlotFromSupabase().then(() => {
+            if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+                renderMarketplaceProductsDisplayLoop();
+            }
+        });
     }
+
+    hydrateProductsCacheFromSupabase().then(() => {
+        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+            renderMarketplaceProductsDisplayLoop();
+        }
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+            renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+        if (typeof renderAdminDashboardMetricsCounters === "function") {
+            renderAdminDashboardMetricsCounters();
+        }
+    });
 });
+
+async function hydrateProductsCacheFromSupabase() {
+    const db = getSupabaseClient();
+    if (!db) return;
+
+    const { data, error } = await db
+        .from("products")
+        .select("*");
+
+    if (error) {
+        console.error("Failed to hydrate products cache from Supabase:", error.message);
+        return;
+    }
+
+    if (data) {
+        SYSTEM_DATABASE.products = data.map(item => ({
+            ...item,
+            pid: item.pid || item.id,
+            ownerUid: item.owner_uid || item.ownerUid,
+            name: item.name || item.title,
+            info: item.info || item.description,
+            coverPhoto: item.image_url || item.coverPhoto || "assets/placeholder-product.png",
+            clickCount: item.click_count || item.clicks || 0
+        }));
+    }
+}
 
 /**
  * Structural Architecture, Layout & View Rendering Module Engines
@@ -1608,6 +1698,7 @@ async function executeCommitNewPasswordToSystemDatabase() {
 function buildCategoryRibbonFilterInterfaceElements() {
     const structuralCategoryListArray = ["Trending", "Electrical Appliances", "Mobile Devices & Computers", "Home Furniture", "Fashion Clothing Apparel", "Automotive Parts & Engines","Beauty & Personal Care", "Sports, Fitness and Outdoors", "Groceries & Essentials", "Others"];
     const targetsWrapperNode = document.getElementById("category-items-container");
+    if (!targetsWrapperNode) return;
     targetsWrapperNode.innerHTML = "";
     
     structuralCategoryListArray.forEach(catName => {
@@ -1723,36 +1814,56 @@ function getSequentialAdsChunk(adList, storageKey, countNeeded) {
 
 function renderMarketplaceProductsDisplayLoop() {
     const loopDisplayTargetGrid = document.getElementById("products-display-grid");
-    if(!loopDisplayTargetGrid) return;
-    
+    if (!loopDisplayTargetGrid) return;
+
     loopDisplayTargetGrid.innerHTML = "";
     let baselineCurrencyIndicatorSymbol = "₦";
     let locationFilteringCriteriaString = "Nigeria";
-    
-    if(APP_STATE.currentUser) {
-        locationFilteringCriteriaString = APP_STATE.currentUser.country;
-        baselineCurrencyIndicatorSymbol = (APP_STATE.currentUser.country === 'Nigeria') ? '₦' : '$';
-    }
-    
-    const leaderboard = SYSTEM_DATABASE.pinnedLeaderboard || [];
-    const adminSlotPid = SYSTEM_DATABASE.adminSlot;
-    
-    let computedInventoryOutputArray = SYSTEM_DATABASE.products.filter(item => {
-        const structuralOwnerAccountPointer = SYSTEM_DATABASE.users.find(u => u.uid === item.ownerUid);
-        if(!structuralOwnerAccountPointer) return false;
-        if(structuralOwnerAccountPointer.country !== locationFilteringCriteriaString) return false;
-        
-        const isAdminSlotItem = Boolean(adminSlotPid && item.pid === adminSlotPid);
 
-        if(!isAdminSlotItem && APP_STATE.currentSelectedCategory !== 'Trending' && item.category !== APP_STATE.currentSelectedCategory) {
+    if (APP_STATE && APP_STATE.currentUser) {
+        locationFilteringCriteriaString = APP_STATE.currentUser.country || "Nigeria";
+        baselineCurrencyIndicatorSymbol = (locationFilteringCriteriaString === 'Nigeria') ? '₦' : '$';
+    }
+
+    const productsList = Array.isArray(SYSTEM_DATABASE.products) ? SYSTEM_DATABASE.products : [];
+    const usersList = Array.isArray(SYSTEM_DATABASE.users) ? SYSTEM_DATABASE.users : [];
+    const leaderboard = Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard) ? SYSTEM_DATABASE.pinnedLeaderboard : [];
+    const adminSlotPid = SYSTEM_DATABASE.adminSlot;
+
+    let computedInventoryOutputArray = productsList.filter(item => {
+        if (!item) return false;
+
+        const structuralOwnerAccountPointer = usersList.find(
+            u => u.uid === item.ownerUid || u.id === item.ownerUid
+        );
+
+        // Determine country without dropping items when users haven't finished hydrating yet
+        const itemCountry =
+            (structuralOwnerAccountPointer && structuralOwnerAccountPointer.country) ||
+            item.country ||
+            locationFilteringCriteriaString;
+
+        if (itemCountry !== locationFilteringCriteriaString) return false;
+
+        const isAdminSlotItem = Boolean(adminSlotPid && item.pid === adminSlotPid);
+        const itemCategory = item.category || "Others";
+
+        if (
+            !isAdminSlotItem &&
+            APP_STATE.currentSelectedCategory !== 'Trending' &&
+            itemCategory !== APP_STATE.currentSelectedCategory
+        ) {
             return false;
         }
-        
-        if(APP_STATE.searchQuery !== '') {
-            const matchTitleFlag = item.name.toLowerCase().includes(APP_STATE.searchQuery);
-            const matchInfoFlag = item.info.toLowerCase().includes(APP_STATE.searchQuery);
-            if(!matchTitleFlag && !matchInfoFlag) return false;
+
+        if (APP_STATE.searchQuery !== '') {
+            const titleText = String(item.name || item.title || "").toLowerCase();
+            const infoText = String(item.info || item.description || "").toLowerCase();
+            const matchTitleFlag = titleText.includes(APP_STATE.searchQuery);
+            const matchInfoFlag = infoText.includes(APP_STATE.searchQuery);
+            if (!matchTitleFlag && !matchInfoFlag) return false;
         }
+
         return true;
     });
 
@@ -1761,15 +1872,20 @@ function renderMarketplaceProductsDisplayLoop() {
     let normalItems = computedInventoryOutputArray.filter(item => !leaderboard.includes(item.pid) && item.pid !== adminSlotPid);
 
     pinnedItems.sort((first, second) => leaderboard.indexOf(first.pid) - leaderboard.indexOf(second.pid));
-    normalItems.sort((first, second) => (second.clickCount || 0) - (first.clickCount || 0));
+    normalItems.sort((first, second) => (Number(second.clickCount) || 0) - (Number(first.clickCount) || 0));
 
     let combinedFilteredOutput = [...adminPinnedItem, ...pinnedItems, ...normalItems];
     let displayArrayToProcess = [...combinedFilteredOutput];
-    
-    if(displayArrayToProcess.length < 20) {
+
+    if (displayArrayToProcess.length < 20) {
         let backfillDeficitCount = 20 - displayArrayToProcess.length;
-        const structuralExternalAffiliateSourcesNamesArray = ["Jumia Hub Feed", "Temu Global Logistic Feed", "Jiji Local Ad Scraping Matrix", "Konga Digital Marketplace Warehouse"];
-        for(let idx = 0; idx < backfillDeficitCount; idx++) {
+        const structuralExternalAffiliateSourcesNamesArray = [
+            "Jumia Hub Feed",
+            "Temu Global Logistic Feed",
+            "Jiji Local Ad Scraping Matrix",
+            "Konga Digital Marketplace Warehouse"
+        ];
+        for (let idx = 0; idx < backfillDeficitCount; idx++) {
             let sourcePointerString = structuralExternalAffiliateSourcesNamesArray[idx % structuralExternalAffiliateSourcesNamesArray.length];
             displayArrayToProcess.push({
                 pid: `ext_mock_${idx}`,
@@ -1785,30 +1901,43 @@ function renderMarketplaceProductsDisplayLoop() {
             });
         }
     }
-    
+
     // Calculate how many ads are required (1 ad per 4 products)
     const totalAdsNeeded = Math.floor(displayArrayToProcess.length / 4);
     const adsToInject = getSequentialAdsChunk(gridAdsPool, 'lastGridAdIndex', totalAdsNeeded);
     let adPointer = 0;
 
     displayArrayToProcess.forEach((product, index) => {
-        const contextualOwnerRecord = SYSTEM_DATABASE.users.find(u => u.uid === product.ownerUid);
-        const ownerCorporateEntityLabel = contextualOwnerRecord ? contextualOwnerRecord.businessName : "External Distribution Global Network Services Partner Hub";
-        const ownerCircularAvatarSrcString = (contextualOwnerRecord && contextualOwnerRecord.avatar) ? contextualOwnerRecord.avatar : "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
-        
+        const contextualOwnerRecord = usersList.find(
+            u => u.uid === product.ownerUid || u.id === product.ownerUid
+        );
+        const ownerCorporateEntityLabel = contextualOwnerRecord
+            ? (contextualOwnerRecord.businessName || contextualOwnerRecord.identityName || "Verified Seller")
+            : (product.ownerBusinessName || product.ownerName || "External Distribution Global Network Services Partner Hub");
+
+        const ownerCircularAvatarSrcString = (contextualOwnerRecord && contextualOwnerRecord.avatar)
+            ? contextualOwnerRecord.avatar
+            : "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
+
         const cardContainerBlockElement = document.createElement("div");
         cardContainerBlockElement.className = "product-item-card-container rounded-rect";
-        
+
         const isProductAdminPinned = (product.pid === adminSlotPid);
         const isProductPinned = leaderboard.includes(product.pid);
-        
+
         let pinnedBadgeHTML = '';
         if (isProductAdminPinned) {
             pinnedBadgeHTML = `<span style="background:crimson; color:white; padding:2px 8px; font-size:0.7rem; border-radius:4px; font-weight:bold; margin-left:auto;">👑</span>`;
         } else if (isProductPinned) {
             pinnedBadgeHTML = `<span style="background:var(--fort-blue-light); color:white; padding:2px 8px; font-size:0.7rem; border-radius:4px; font-weight:bold; margin-left:auto;">📌</span>`;
         }
-            
+
+        const safeProductName = product.name || product.title || "Untitled Product";
+        const safeProductInfo = String(product.info || product.description || "").substring(0, 100);
+        const numericPrice = Number(product.price);
+        const formattedPrice = Number.isFinite(numericPrice) ? numericPrice.toLocaleString() : "0";
+        const safeCoverPhoto = product.coverPhoto || product.image_url || "assets/placeholder-product.png";
+
         cardContainerBlockElement.innerHTML = `
             <div class="poster-profile-strip" onclick="event.stopPropagation(); launchDetailedUserProfileContextOverlaySummaryModal('${product.ownerUid}');">
                 <img class="mini-profile-avatar circle-container" src="${ownerCircularAvatarSrcString}" alt="Avatar">
@@ -1816,12 +1945,12 @@ function renderMarketplaceProductsDisplayLoop() {
                 ${pinnedBadgeHTML}
             </div>
             <div class="product-card-image-box" onclick="launchComprehensiveProductSpecificationsExpandedModalView('${product.pid}')">
-                <img src="${product.coverPhoto}" alt="Inventory Core Component Render">
+                <img src="${safeCoverPhoto}" alt="Inventory Core Component Render">
             </div>
             <div class="product-card-details-block" onclick="launchComprehensiveProductSpecificationsExpandedModalView('${product.pid}')">
-                <h4 class="product-card-title">${product.name}</h4>
-                <p class="product-card-description">${product.info.substring(0, 100)}</p>
-                <div class="product-card-price-tag">${baselineCurrencyIndicatorSymbol}${product.price.toLocaleString()}</div>
+                <h4 class="product-card-title">${safeProductName}</h4>
+                <p class="product-card-description">${safeProductInfo}</p>
+                <div class="product-card-price-tag">${baselineCurrencyIndicatorSymbol}${formattedPrice}</div>
                 <div class="btn-group" style="margin-top:auto;">
                     ${product.isExternalAffiliateNodeFlag ?
                         `<button class="btn-gray" style="width:100%; font-size:0.8rem;" onclick="event.stopPropagation(); alert('Redirecting external processing pipelines traces safely to affiliate endpoints portals.')">Visit Merchant Channel Portal</button>` :
@@ -1837,7 +1966,7 @@ function renderMarketplaceProductsDisplayLoop() {
             const currentAd = adsToInject[adPointer];
             const adCardElement = document.createElement("div");
             adCardElement.className = "product-item-card-container rounded-rect ad-card-item";
-            
+
             let adMediaHTML = (currentAd.type === 'video')
                 ? `<video src="${currentAd.src}" autoplay muted loop playsinline></video>`
                 : `<img src="${currentAd.src}" alt="${currentAd.header}">`;
@@ -1854,6 +1983,7 @@ function renderMarketplaceProductsDisplayLoop() {
         }
     });
 }
+
 
 // ==========================================
 // STICKY FOOTER ADVERTISEMENT ENGINE
@@ -1888,14 +2018,78 @@ window.addEventListener('DOMContentLoaded', () => {
     setupFooterAdBar();
 });
 
-/**
- * Dedicated helper function to increment hit count and save to web storage
- */
-function recordProductHitCount(productIdTokenKey) {
-    const targetedProduct = SYSTEM_DATABASE.products.find(p => p.pid === productIdTokenKey);
+async function recordProductHitCount(productIdTokenKey) {
+    if (!productIdTokenKey) return;
+
+    if (typeof SYSTEM_DATABASE === "undefined") {
+        window.SYSTEM_DATABASE = { products: [] };
+    }
+    if (!Array.isArray(SYSTEM_DATABASE.products)) {
+        SYSTEM_DATABASE.products = [];
+    }
+
+    // 1. Update local in-memory state immediately so UI counters and sorting reflect the click
+    const targetedProduct = SYSTEM_DATABASE.products.find(
+        p => p && (p.pid === productIdTokenKey || String(p.id) === String(productIdTokenKey))
+    );
     if (targetedProduct) {
-        targetedProduct.clickCount = (targetedProduct.clickCount || 0) + 1;
-        syncPlatformDatabaseStateToWebStorage();
+        targetedProduct.clickCount = (Number(targetedProduct.clickCount) || 0) + 1;
+    }
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        return;
+    }
+
+    try {
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const filters = [`pid.eq.${productIdTokenKey}`];
+        if (uuidRegex.test(String(productIdTokenKey))) {
+            filters.push(`id.eq.${productIdTokenKey}`);
+        }
+        if (targetedProduct && targetedProduct.id && uuidRegex.test(String(targetedProduct.id))) {
+            filters.push(`id.eq.${targetedProduct.id}`);
+        }
+
+        // 2. Read current count safely (use only the column name that exists in your `products` table)
+        const { data: rows, error: fetchError } = await db
+            .from("products")
+            .select("id, pid, click_count")
+            .or(filters.join(","))
+            .limit(1);
+
+        if (fetchError) {
+            console.error("Failed to fetch product click count from Supabase:", fetchError.message);
+            return;
+        }
+
+        const currentRow = rows && rows[0];
+        if (!currentRow) return;
+
+        const baseCount = Number(currentRow.click_count) || (targetedProduct ? Number(targetedProduct.clickCount) - 1 : 0);
+        const nextCount = Math.max(0, baseCount) + 1;
+
+        const matchColumn = currentRow.pid ? "pid" : "id";
+        const matchValue = currentRow.pid ? currentRow.pid : currentRow.id;
+
+        const { error: updateError } = await db
+            .from("products")
+            .update({ click_count: nextCount })
+            .eq(matchColumn, matchValue);
+
+        if (updateError) {
+            console.error("Failed to update click_count in Supabase:", updateError.message);
+            return;
+        }
+
+        if (targetedProduct) {
+            targetedProduct.clickCount = nextCount;
+        }
+    } catch (err) {
+        console.error("Error executing recordProductHitCount:", err.message);
     }
 }
 
@@ -2206,17 +2400,6 @@ window.addEventListener("DOMContentLoaded", () => {
     handleProductUrlRouting();
 });
 
-function toggleAdminExclusiveSlotState(pid) {
-    if (SYSTEM_DATABASE.adminSlot === pid) {
-        SYSTEM_DATABASE.adminSlot = null;
-        showTopRightToast("Admin slot unassigned successfully.", "error");
-    } else {
-        SYSTEM_DATABASE.adminSlot = pid;
-        showTopRightToast("Admin slot assigned to this product exclusively.", "success");
-    }
-    administrativeSaveAndRefreshDisplay(pid);
-}
-
 /**
  * Action execution function modifying pin placement parameter assignments fields on target listings 
  */
@@ -2335,46 +2518,105 @@ function launchPinnedProductsLeaderboardModal() {
     document.getElementById("pinned-leaderboard-modal").style.display = "flex";
 }
 
-/**
- * Changes rank index ordering position up or down inside leaderboard tracking fields arrays
- */
-function shiftLeaderboardRankPosition(pid, directionalDeltaIndex) {
-    const leaderboard = SYSTEM_DATABASE.pinnedLeaderboard || [];
-    const targetIndex = leaderboard.indexOf(pid);
-    
-    if (targetIndex === -1) return;
-    
-    const computedNewPositionIndex = targetIndex + directionalDeltaIndex;
-    
-    // Bounds limit checks
-    if (computedNewPositionIndex < 0 || computedNewPositionIndex >= leaderboard.length) return;
-    
-    // Swap array position keys elements
-    let temporaryHolderPlaceholder = leaderboard[targetIndex];
-    leaderboard[targetIndex] = leaderboard[computedNewPositionIndex];
-    leaderboard[computedNewPositionIndex] = temporaryHolderPlaceholder;
-    
-    // Sync adjustments down across databases
-    administrativeSaveAndRefreshDisplay();
-    launchPinnedProductsLeaderboardModal();
+async function syncAllLeaderboardSlotsToSupabase() {
+  if (!Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard)) return;
+  const maxSlots = Math.max(20, SYSTEM_DATABASE.pinnedLeaderboard.length);
+  for (let i = 0; i < maxSlots; i++) {
+    await syncLeaderboardSlotToSupabase(i);
+  }
 }
 
-/**
- * Removes a product code identifier sequence directly from pinned rankings arrays
- */
-function removeLeaderboardItemDirectly(pid) {
-    const leaderboard = SYSTEM_DATABASE.pinnedLeaderboard || [];
-    const index = leaderboard.indexOf(pid);
-    
-    if (index > -1) {
-        leaderboard.splice(index, 1);
-        if (trackingActiveSelectedLeaderboardPid === pid) {
-            trackingActiveSelectedLeaderboardPid = null;
-        }
-        
-        administrativeSaveAndRefreshDisplay(pid);
-        launchPinnedProductsLeaderboardModal();
+async function syncAdminSlotToSupabase(productIdKey) {
+  const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : window.supabaseClient;
+  if (!db) {
+    console.error("Supabase client is not ready yet.");
+    return;
+  }
+
+  const { error } = await db
+    .from("platform_settings")
+    .upsert(
+      {
+        id: "main",
+        admin_slot: productIdKey || null,
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: "id" }
+    );
+
+  if (error) {
+    console.error("Failed to sync adminSlot to Supabase:", error.message);
+  }
+}
+
+async function loadAdminSlotFromSupabase() {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : window.supabaseClient;
+    if (!db) {
+        console.error("Supabase client is not ready yet.");
+        return null;
     }
+
+    const { data, error } = await db
+        .from("platform_settings")
+        .select("admin_slot")
+        .eq("id", "main")
+        .maybeSingle();
+
+    if (error) {
+        console.error("Failed to load adminSlot from Supabase:", error.message);
+        return null;
+    }
+
+    SYSTEM_DATABASE.adminSlot = data?.admin_slot || null;
+    return SYSTEM_DATABASE.adminSlot;
+}
+
+async function executeToggleProductPinState(productIdKey) {
+  if (!Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard)) {
+    SYSTEM_DATABASE.pinnedLeaderboard = [];
+  }
+
+  const existingIndex = SYSTEM_DATABASE.pinnedLeaderboard.indexOf(productIdKey);
+  if (existingIndex !== -1) {
+    SYSTEM_DATABASE.pinnedLeaderboard.splice(existingIndex, 1);
+  } else {
+    SYSTEM_DATABASE.pinnedLeaderboard.push(productIdKey);
+  }
+
+  administrativeSaveAndRefreshDisplay(productIdKey);
+  await syncAllLeaderboardSlotsToSupabase();
+}
+
+async function toggleAdminExclusiveSlotState(pid) {
+  SYSTEM_DATABASE.adminSlot = SYSTEM_DATABASE.adminSlot === pid ? null : pid;
+  administrativeSaveAndRefreshDisplay(pid);
+  await syncAdminSlotToSupabase(SYSTEM_DATABASE.adminSlot);
+}
+
+async function shiftLeaderboardRankPosition(index, direction) {
+  const list = SYSTEM_DATABASE.pinnedLeaderboard;
+  if (!Array.isArray(list)) return;
+
+  const targetIndex = index + direction;
+  if (index < 0 || index >= list.length || targetIndex < 0 || targetIndex >= list.length) {
+    return;
+  }
+
+  const [movedItem] = list.splice(index, 1);
+  list.splice(targetIndex, 0, movedItem);
+
+  administrativeSaveAndRefreshDisplay(movedItem);
+  await syncLeaderboardSlotToSupabase(index);
+  await syncLeaderboardSlotToSupabase(targetIndex);
+}
+
+async function removeLeaderboardItemDirectly(index) {
+  const list = SYSTEM_DATABASE.pinnedLeaderboard;
+  if (!Array.isArray(list) || index < 0 || index >= list.length) return;
+
+  const [removedItem] = list.splice(index, 1);
+  administrativeSaveAndRefreshDisplay(removedItem);
+  await syncAllLeaderboardSlotsToSupabase();
 }
 
 /**
@@ -3240,13 +3482,23 @@ async function executePipelineCommitNewInventoryPostRecord() {
     const aiInfo = aiInfoInput ? aiInfoInput.value.trim() : "";
     const priceRaw = priceInput ? priceInput.value : "";
 
-    // Validate core compulsory fields
     if (!name || !info || !priceRaw || !imageInput || !imageInput.files || !imageInput.files[0]) {
-        if (typeof showTopRightToast === 'function') {
+        if (typeof showTopRightToast === "function") {
             showTopRightToast("All compulsory info must be imputed and select an image before publishing.", "error");
         } else {
             alert("All compulsory info must be imputed and select an image before publishing.");
         }
+        return;
+    }
+
+    const db = getSupabaseClient();
+    if (!db) {
+        showTopRightToast("Supabase client is not ready yet.", "error");
+        return;
+    }
+
+    if (typeof uploadProductImageToSupabaseStorage !== "function") {
+        showTopRightToast("Product image upload helper is unavailable.", "error");
         return;
     }
 
@@ -3256,66 +3508,94 @@ async function executePipelineCommitNewInventoryPostRecord() {
             publishBtn.innerText = "Publishing...";
         }
 
-        // Compress and extract Base64 data URL reliably
-        const productImgDataUrl = await compressImageFile(imageInput.files[0]);
+        const generatedPid = "p_" + Date.now();
+        const ownerUid = (APP_STATE && APP_STATE.currentUser)
+            ? (APP_STATE.currentUser.uid || APP_STATE.currentUser.id)
+            : "user_" + Date.now();
+        const ownerCountry = (APP_STATE && APP_STATE.currentUser && APP_STATE.currentUser.country)
+            ? APP_STATE.currentUser.country
+            : "Nigeria";
 
-        // Isolate owner profile data points safely
-        const ownerUid = APP_STATE.currentUser ? APP_STATE.currentUser.uid : ("user_" + Date.now());
-        const ownerName = APP_STATE.currentUser ? (APP_STATE.currentUser.identityName || APP_STATE.currentUser.username || "User Account") : "User Account";
-        const ownerBusinessName = APP_STATE.currentUser ? (APP_STATE.currentUser.businessName || ownerName) : ownerName;
+        // 1. Compress image, then upload strictly to Supabase Storage ('product-images')
+        const compressedDataUrl = typeof compressImageFile === "function"
+            ? await compressImageFile(imageInput.files[0])
+            : null;
 
-        const finalProductInstanceObjectNode = {
-            pid: "p_" + Date.now(),
-            ownerUid: ownerUid,
-            ownerName: ownerName,
-            ownerBusinessName: ownerBusinessName,
+        const uploadSource = compressedDataUrl || imageInput.files[0];
+        const imageUrl = await uploadProductImageToSupabaseStorage(uploadSource, generatedPid);
+
+        if (!imageUrl) {
+            showTopRightToast("Product image upload to Supabase Storage failed. Product was not published.", "error");
+            return;
+        }
+
+        // 2. Insert record into Supabase 'products' table
+        const dbProductPayload = {
+            pid: generatedPid,
+            owner_uid: ownerUid,
             name: name,
             category: cat,
             info: info,
+            ai_info: aiInfo || "Standard platform baseline listed trading stock profile object reference specifications tracking structure model elements values data parameters.",
             price: parseFloat(priceRaw),
-            coverPhoto: productImgDataUrl,
-            aiInfo: aiInfo || "Standard platform baseline listed trading stock profile object reference specifications tracking structure model elements values data parameters.",
-            clickCount: 0,
-            createdAt: new Date().toISOString()
+            image_url: imageUrl,
+            country: ownerCountry,
+            click_count: 0
         };
 
-        // Save to local state memory
-        if (typeof SYSTEM_DATABASE === 'undefined') window.SYSTEM_DATABASE = {};
-        if (!SYSTEM_DATABASE.products) SYSTEM_DATABASE.products = [];
-        SYSTEM_DATABASE.products.push(finalProductInstanceObjectNode);
+        const { data: insertedRow, error: insertError } = await db
+            .from("products")
+            .insert([dbProductPayload])
+            .select()
+            .single();
 
-        // Update dashboard product counter (+1)
-        if (typeof updateAdminDashboardMetricCount === 'function') {
-            updateAdminDashboardMetricCount("lbl-metric-total-products-count", 1, "Products");
+        if (insertError) {
+            console.error("Failed to insert product into Supabase:", insertError.message);
+            showTopRightToast("Database save failed: " + insertError.message, "error");
+            return;
         }
-        if (typeof renderAdminDashboardMetricsCounters === 'function') {
+
+        // 3. Normalize to client shape and update SYSTEM_DATABASE
+        const finalProductInstanceObjectNode = {
+            ...insertedRow,
+            pid: insertedRow.pid || insertedRow.id || generatedPid,
+            ownerUid: insertedRow.owner_uid || ownerUid,
+            name: insertedRow.name,
+            category: insertedRow.category,
+            info: insertedRow.info,
+            price: Number(insertedRow.price) || parseFloat(priceRaw),
+            coverPhoto: insertedRow.image_url || imageUrl,
+            aiInfo: insertedRow.ai_info || aiInfo,
+            country: insertedRow.country || ownerCountry,
+            clickCount: Number(insertedRow.click_count) || 0
+        };
+
+        if (typeof SYSTEM_DATABASE === "undefined") window.SYSTEM_DATABASE = {};
+        if (!SYSTEM_DATABASE.products) SYSTEM_DATABASE.products = [];
+        SYSTEM_DATABASE.products.unshift(finalProductInstanceObjectNode);
+
+        if (typeof renderAdminDashboardMetricsCounters === "function") {
             renderAdminDashboardMetricsCounters();
         }
 
-        // Safe web storage persistence (isolated so quota errors won't throw user-facing exceptions)
-        try {
-            if (typeof syncPlatformDatabaseStateToWebStorage === 'function') {
-                syncPlatformDatabaseStateToWebStorage();
-            }
-        } catch (storageErr) {
-            console.warn("Storage quota reached. Product saved in memory for active session:", storageErr);
-        }
-        
-        if (typeof closeActiveModalDirectly === 'function') {
-            closeActiveModalDirectly('auth-modal');
-        }
-        
-        if (typeof showTopRightToast === 'function') {
-            showTopRightToast("Product posted successfully!", "success");
-        }
-        
-        if (typeof renderMarketplaceProductsDisplayLoop === 'function') {
-            renderMarketplaceProductsDisplayLoop();
+        if (typeof closeActiveModalDirectly === "function") {
+            closeActiveModalDirectly("auth-modal");
         }
 
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Product posted successfully!", "success");
+        }
+
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+            renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+
+        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+            renderMarketplaceProductsDisplayLoop();
+        }
     } catch (err) {
         console.error("Product publishing pipeline error:", err);
-        if (typeof showTopRightToast === 'function') {
+        if (typeof showTopRightToast === "function") {
             showTopRightToast("An error occurred while uploading your product. Please try again.", "error");
         }
     } finally {
@@ -4068,6 +4348,56 @@ async function updateProfileAvatar(fileOrBase64) {
     }
 }
 
+async function loadLeaderboardFromSupabase() {
+    const db = getSupabaseClient();
+    if (!db) return;
+
+    const { data, error } = await db
+        .from('leaderboard_slots')
+        .select('*')
+        .order('slot_index', { ascending: true });
+
+    if (error) {
+        console.error("Error loading leaderboard slots:", error.message);
+        return;
+    }
+
+    // Reconstruct your arrays from database rows
+    SYSTEM_DATABASE.pinnedLeaderboard = Array(20).fill(null);
+    SYSTEM_DATABASE.slotMetadata = Array(20).fill(null);
+
+    data.forEach(row => {
+        SYSTEM_DATABASE.pinnedLeaderboard[row.slot_index] = row.product_pid;
+        SYSTEM_DATABASE.slotMetadata[row.slot_index] = {
+            expirationTime: row.expiration_time ? Number(row.expiration_time) : null,
+            autoRenew: row.auto_renew,
+            previousOwnerUid: row.previous_owner_uid
+        };
+    });
+}
+
+async function syncLeaderboardSlotToSupabase(slotIndex) {
+    const db = getSupabaseClient();
+    if (!db) return;
+
+    const productPid = SYSTEM_DATABASE.pinnedLeaderboard[slotIndex];
+    const meta = SYSTEM_DATABASE.slotMetadata[slotIndex];
+
+    const { error } = await db
+        .from('leaderboard_slots')
+        .update({
+            product_pid: productPid,
+            expiration_time: meta.expirationTime,
+            auto_renew: meta.autoRenew,
+            previous_owner_uid: meta.previousOwnerUid
+        })
+        .eq('slot_index', slotIndex);
+
+    if (error) {
+        console.error(`Failed to sync slot #${slotIndex} to Supabase:`, error.message);
+    }
+}
+
 // Cleaned pricing matrix matching exactly 20 slots from your specifications
 const LEADERBOARD_SLOT_PRICES = [
     6000, 5500, 5000, 4750, 4500, 4250, 4000, 3750, 3500, 3250,
@@ -4388,13 +4718,16 @@ function executeActualPaystackIframePopRuntime(slotIndex) {
     }
 }
 
-function processPaystackPaymentSuccess(slotIndex) {
+async function processPaystackPaymentSuccess(slotIndex) {
     const now = Date.now();
     const oneMonthDurationMs = 30 * 24 * 60 * 60 * 1000; // RULE: Valid for only one month[cite: 1]
     
     SYSTEM_DATABASE.slotMetadata[slotIndex].expirationTime = now + oneMonthDurationMs;
     SYSTEM_DATABASE.slotMetadata[slotIndex].previousOwnerUid = APP_STATE.currentUser.uid;
     
+    // Sync the updated slot metadata state to your Supabase cloud table
+    await syncLeaderboardSlotToSupabase(slotIndex);
+
     // RULE: Anytime successful payment is made, send message by admin indicating purchase was successful[cite: 1]
     sendFortMartAdminSystemNotification(
         APP_STATE.currentUser.uid, 
@@ -4452,7 +4785,7 @@ function launchManageSlotModal(slotIndex) {
     document.body.appendChild(managementModalContainer);
 }
 
-function saveSlotAllocationSettingsMapping(slotIndex) {
+async function saveSlotAllocationSettingsMapping(slotIndex) {
     const selectedProductId = document.getElementById("slot-product-mapping-dropdown").value;
 
     if (selectedProductId === "") {
@@ -4468,6 +4801,9 @@ function saveSlotAllocationSettingsMapping(slotIndex) {
         showTopRightToast("Leaderboard slot mapping criteria update applied successfully!", "success");
     }
 
+    // Sync the updated slot mapping state to your Supabase cloud table
+    await syncLeaderboardSlotToSupabase(slotIndex);
+
     const modalElement = document.getElementById("manage-slot-allocation-modal");
     if (modalElement) modalElement.remove();
 
@@ -4478,10 +4814,13 @@ function saveSlotAllocationSettingsMapping(slotIndex) {
 function cancelActiveSlotSubscription(slotIndexPositionId) {
     if (!SYSTEM_DATABASE.pinnedLeaderboard) return;
     
-    displayConfirmationModalOverlayAction("Are you sure you want to cancel this slot positioning subscription setup?", () => {
+    displayConfirmationModalOverlayAction("Are you sure you want to cancel this slot positioning subscription setup?", async () => {
         SYSTEM_DATABASE.pinnedLeaderboard[slotIndexPositionId] = null;
         SYSTEM_DATABASE.slotMetadata[slotIndexPositionId].expirationTime = null;
         SYSTEM_DATABASE.slotMetadata[slotIndexPositionId].previousOwnerUid = null;
+        
+        // Sync the cleared slot state to your Supabase cloud table
+        await syncLeaderboardSlotToSupabase(slotIndexPositionId);
         
         administrativeSaveAndRefreshDisplay();
         renderAccountInventoryLedgerManagementDashboardGrid();
@@ -5243,16 +5582,13 @@ function launchEditProductInventoryModalFormLayoutShell(targetProductIdKeyValueS
         
         <div class="btn-group">
             <button onclick="closeActiveModalDirectly('auth-modal')" class="btn-gray">Cancel</button> 
-            <button onclick="verifyEditPasswordAndProceedNonFirebase('${targetProductIdKeyValueString}')" class="btn-blue">Verify Password Phrase</button>
+            <button onclick="verifyEditPasswordAndProceed('${targetProductIdKeyValueString}')" class="btn-blue">Verify Password Phrase</button>
         </div>
     `;
     document.getElementById("auth-modal").classList.add("active");
 }
 
-/**
- * Validates the password inline and proceeds to Step 2 form view
- */
-function verifyEditPasswordAndProceedNonFirebase(targetProductIdKeyValueString) {
+function verifyEditPasswordAndProceed(targetProductIdKeyValueString) {
     const enteredPassword = document.getElementById("edit-verify-password").value;
     const errNode = document.getElementById("err-edit-reauth-msg");
     
@@ -5264,14 +5600,10 @@ function verifyEditPasswordAndProceedNonFirebase(targetProductIdKeyValueString) 
         return;
     }
     
-    // Proceed to Step 2 Form Presentation
-    renderActualEditProductFormNonFirebase(targetProductIdKeyValueString);
+    renderActualEditProductForm(targetProductIdKeyValueString);
 }
 
-/**
- * Step 2: Displays information inputs for the specified asset post
- */
-function renderActualEditProductFormNonFirebase(targetProductIdKeyValueString) {
+function renderActualEditProductForm(targetProductIdKeyValueString) {
     const targetProduct = SYSTEM_DATABASE.products.find(p => p.pid === targetProductIdKeyValueString);
     if (!targetProduct) return;
 
@@ -5332,82 +5664,392 @@ function renderActualEditProductFormNonFirebase(targetProductIdKeyValueString) {
     setupImagePreviewListener();
 }
 
-function executePipelineCommitUpdatedInventoryPostRecord(targetProductIdKeyValueString) {
-    const name = document.getElementById("editprod-name").value.trim();
-    const cat = document.getElementById("editprod-cat").value;
-    const info = document.getElementById("editprod-info").value.trim();
+function extractProductStoragePath(publicUrl) {
+    if (!publicUrl || typeof publicUrl !== "string") return null;
+    const marker = "/object/public/product-images/";
+    const idx = publicUrl.indexOf(marker);
+    if (idx === -1) return null;
+    return decodeURIComponent(publicUrl.slice(idx + marker.length).split("?")[0]);
+}
+
+async function executePipelineCommitUpdatedInventoryPostRecord(targetProductIdKeyValueString) {
+    const nameInput = document.getElementById("editprod-name");
+    const catInput = document.getElementById("editprod-cat");
+    const infoInput = document.getElementById("editprod-info");
+    const imageInput = document.getElementById("imageInput");
     const imagePreview = document.getElementById("imagePreview");
-    const aiInfo = document.getElementById("editprod-aiinfo").value.trim();
-    const priceRaw = document.getElementById("editprod-price").value;
-    
-    if(name === "" || info === "" || priceRaw === "" || !imagePreview.src || imagePreview.src === "") {
-        showTopRightToast("All compulsory info must be imputed.", "info");
+    const aiInfoInput = document.getElementById("editprod-aiinfo");
+    const priceInput = document.getElementById("editprod-price");
+    const saveBtn = document.querySelector("#auth-modal-content button.btn-blue");
+
+    const name = nameInput ? nameInput.value.trim() : "";
+    const cat = catInput ? catInput.value : "Others";
+    const info = infoInput ? infoInput.value.trim() : "";
+    const aiInfo = aiInfoInput ? aiInfoInput.value.trim() : "";
+    const priceRaw = priceInput ? priceInput.value : "";
+    const existingSrc = imagePreview ? imagePreview.src : "";
+
+    if (!name || !info || !priceRaw || !existingSrc) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("All compulsory info must be imputed.", "info");
+        } else {
+            alert("All compulsory info must be imputed.");
+        }
         return;
     }
-    
-    const productStructuralIndexMatchId = SYSTEM_DATABASE.products.findIndex(p => p.pid === targetProductIdKeyValueString);
-    if(productStructuralIndexMatchId !== -1) {
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].name = name;
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].category = cat;
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].info = info;
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].price = parseFloat(priceRaw);
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].coverPhoto = imagePreview.src;
-        SYSTEM_DATABASE.products[productStructuralIndexMatchId].aiInfo = aiInfo || "Standard platform baseline listed trading stock profile object reference specifications tracking structure model elements values data parameters.";
-        
-        syncPlatformDatabaseStateToWebStorage();
-        
-        closeActiveModalDirectly('auth-modal');
-        showTopRightToast("Product Details Updated Successfully", "success");
-        
-        renderAccountInventoryLedgerManagementDashboardGrid();
-        renderMarketplaceProductsDisplayLoop();
-        renderAdminDashboardMetricsCounters();
-    } else {
-        showTopRightToast("Error mapping product tracking instance registry.", "error");
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Supabase client is not ready yet.", "error");
+        }
+        return;
+    }
+
+    if (typeof SYSTEM_DATABASE === "undefined") window.SYSTEM_DATABASE = {};
+    if (!Array.isArray(SYSTEM_DATABASE.products)) SYSTEM_DATABASE.products = [];
+
+    const productStructuralIndexMatchId = SYSTEM_DATABASE.products.findIndex(
+        p => p.pid === targetProductIdKeyValueString || String(p.id) === String(targetProductIdKeyValueString)
+    );
+    const existingProduct = productStructuralIndexMatchId !== -1
+        ? SYSTEM_DATABASE.products[productStructuralIndexMatchId]
+        : null;
+    const previousImageUrl = (existingProduct && (existingProduct.coverPhoto || existingProduct.image_url)) || existingSrc;
+
+    try {
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.innerText = "Saving...";
+        }
+
+        let finalImageUrl = existingSrc;
+        let uploadedNewImage = false;
+
+        // Upload new image strictly to Supabase Storage; do not fall back to base64 data URLs
+        if (imageInput && imageInput.files && imageInput.files[0]) {
+            const compressedDataUrl = typeof compressImageFile === "function"
+                ? await compressImageFile(imageInput.files[0])
+                : null;
+
+            if (!compressedDataUrl || typeof uploadProductImageToSupabaseStorage !== "function") {
+                if (typeof showTopRightToast === "function") {
+                    showTopRightToast("Image upload helper is unavailable.", "error");
+                }
+                return;
+            }
+
+            const uploadKey = (existingProduct && (existingProduct.pid || existingProduct.id)) || targetProductIdKeyValueString;
+            const uploadedUrl = await uploadProductImageToSupabaseStorage(compressedDataUrl, uploadKey);
+
+            if (!uploadedUrl) {
+                if (typeof showTopRightToast === "function") {
+                    showTopRightToast("Product image upload to Supabase Storage failed. Changes were not saved.", "error");
+                }
+                return;
+            }
+
+            finalImageUrl = uploadedUrl;
+            uploadedNewImage = true;
+        }
+
+        const resolvedAiInfo = aiInfo || "Standard platform baseline listed trading stock profile object reference specifications tracking structure model elements values data parameters.";
+        const numericPrice = parseFloat(priceRaw);
+
+        const updatePayload = {
+            name: name,
+            category: cat,
+            info: info,
+            ai_info: resolvedAiInfo,
+            price: numericPrice,
+            image_url: finalImageUrl
+        };
+
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const filters = [];
+
+        if (uuidRegex.test(String(targetProductIdKeyValueString))) {
+            filters.push(`id.eq.${targetProductIdKeyValueString}`);
+        }
+        if (existingProduct && existingProduct.id && uuidRegex.test(String(existingProduct.id))) {
+            filters.push(`id.eq.${existingProduct.id}`);
+        }
+        filters.push(`pid.eq.${targetProductIdKeyValueString}`);
+
+        const { data: updatedRow, error: updateError } = await db
+            .from("products")
+            .update(updatePayload)
+            .or(filters.join(","))
+            .select()
+            .single();
+
+        if (updateError) {
+            console.error("Failed to update product in Supabase:", updateError.message);
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Update failed: " + updateError.message, "error");
+            }
+            return;
+        }
+
+        // Clean up previous Supabase Storage object if a new image replaced it
+        if (uploadedNewImage && previousImageUrl && previousImageUrl !== finalImageUrl) {
+            const oldStoragePath = extractProductStoragePath(previousImageUrl);
+            if (oldStoragePath) {
+                const { error: removeError } = await db.storage
+                    .from("product-images")
+                    .remove([oldStoragePath]);
+                if (removeError) {
+                    console.warn("Could not remove old product image:", removeError.message);
+                }
+            }
+        }
+
+        const normalizedUpdatedProduct = {
+            ...(existingProduct || {}),
+            ...(updatedRow || {}),
+            pid: (updatedRow && (updatedRow.pid || updatedRow.id)) || (existingProduct && existingProduct.pid) || targetProductIdKeyValueString,
+            ownerUid: (updatedRow && (updatedRow.owner_uid || updatedRow.ownerUid)) || (existingProduct && existingProduct.ownerUid),
+            name: (updatedRow && updatedRow.name) || name,
+            category: (updatedRow && updatedRow.category) || cat,
+            info: (updatedRow && updatedRow.info) || info,
+            price: updatedRow && updatedRow.price !== undefined ? Number(updatedRow.price) : numericPrice,
+            coverPhoto: (updatedRow && updatedRow.image_url) || finalImageUrl,
+            aiInfo: (updatedRow && updatedRow.ai_info) || resolvedAiInfo,
+            country: (updatedRow && updatedRow.country) || (existingProduct && existingProduct.country)
+        };
+
+        if (productStructuralIndexMatchId !== -1) {
+            SYSTEM_DATABASE.products[productStructuralIndexMatchId] = normalizedUpdatedProduct;
+        } else {
+            SYSTEM_DATABASE.products.unshift(normalizedUpdatedProduct);
+        }
+
+        if (typeof closeActiveModalDirectly === "function") {
+            closeActiveModalDirectly("auth-modal");
+        }
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Product Details Updated Successfully", "success");
+        }
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+            renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+            renderMarketplaceProductsDisplayLoop();
+        }
+        if (typeof renderAdminDashboardMetricsCounters === "function") {
+            renderAdminDashboardMetricsCounters();
+        }
+    } catch (err) {
+        console.error("Product update pipeline error:", err);
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("An error occurred while updating product details.", "error");
+        }
+    } finally {
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.innerText = "Save Changes";
+        }
     }
 }
 
-/**
- * Purges a product listing completely using ONLY local SYSTEM_DATABASE memory.
- * Requires user password confirmation directly inside the overlay modal prompt.
- */
 function executeDeletePlatformInventoryItemListingPostRecord(targetProductIdKeyValueString) {
     const confirmationPromptMessage = "Are you sure you want to delete this product?";
-    
-    displayConfirmationModalOverlayAction(confirmationPromptMessage, () => {
-        // Splice and remove from local application memory arrays safely
-        const structuralIndexMatchPointerId = SYSTEM_DATABASE.products.findIndex(p => p.pid === targetProductIdKeyValueString);
-        
-        if (structuralIndexMatchPointerId !== -1) {
-            SYSTEM_DATABASE.products.splice(structuralIndexMatchPointerId, 1);
-            
-            // Update dashboard product counter (-1)
-            if (typeof updateAdminDashboardMetricCount === "function") {
-                updateAdminDashboardMetricCount("lbl-metric-total-products-count", -1, "Products");
-            }
-            if (typeof renderAdminDashboardMetricsCounters === "function") {
-                renderAdminDashboardMetricsCounters();
-            }
 
-            // Sync mutated array down to local persistent web storage
-            syncPlatformDatabaseStateToWebStorage();
-
-            // REPLACED ALERT: Custom animated success toast
-            showTopRightToast("Product successfully purged from system inventory storage registers.", "success");
-            
-            // Trigger user interface lifecycle rendering view loops to instantly refresh screens
-            if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
-                renderAccountInventoryLedgerManagementDashboardGrid();
-            }
-            if (typeof renderMarketplaceProductsDisplayLoop === "function") {
-                renderMarketplaceProductsDisplayLoop();
-            }
-            renderAdminDashboardMetricsCounters();
-        } else {
-            // REPLACED ALERT: Custom animated error toast
-            showTopRightToast("Error: Target product identifier mapping reference could not be found.", "error");
+    displayConfirmationModalOverlayAction(confirmationPromptMessage, async () => {
+        if (!Array.isArray(SYSTEM_DATABASE.products)) {
+            SYSTEM_DATABASE.products = [];
         }
+
+        const structuralIndexMatchPointerId = SYSTEM_DATABASE.products.findIndex(
+            p => p && (p.pid === targetProductIdKeyValueString || String(p.id) === String(targetProductIdKeyValueString))
+        );
+
+        if (structuralIndexMatchPointerId === -1) {
+            showTopRightToast("Error: Target product identifier mapping reference could not be found.", "error");
+            return;
+        }
+
+        const targetProduct = SYSTEM_DATABASE.products[structuralIndexMatchPointerId];
+        const previousProducts = [...SYSTEM_DATABASE.products];
+        const previousLeaderboard = Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard)
+            ? [...SYSTEM_DATABASE.pinnedLeaderboard]
+            : [];
+        const previousAdminSlot = SYSTEM_DATABASE.adminSlot;
+
+        // 1. Optimistically remove from local memory
+        SYSTEM_DATABASE.products.splice(structuralIndexMatchPointerId, 1);
+
+        const removedPid = targetProduct.pid || targetProductIdKeyValueString;
+        if (Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard)) {
+            SYSTEM_DATABASE.pinnedLeaderboard = SYSTEM_DATABASE.pinnedLeaderboard.map(
+                pid => (pid === removedPid || pid === targetProductIdKeyValueString ? null : pid)
+            );
+        }
+        if (SYSTEM_DATABASE.adminSlot === removedPid || SYSTEM_DATABASE.adminSlot === targetProductIdKeyValueString) {
+            SYSTEM_DATABASE.adminSlot = null;
+        }
+
+        // 2. Delete from Supabase if client is available
+        const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+        if (db) {
+            const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            const filters = [`pid.eq.${removedPid}`];
+
+            if (targetProductIdKeyValueString !== removedPid) {
+                filters.push(`pid.eq.${targetProductIdKeyValueString}`);
+            }
+            if (targetProduct.id && uuidRegex.test(String(targetProduct.id))) {
+                filters.push(`id.eq.${targetProduct.id}`);
+            } else if (uuidRegex.test(String(targetProductIdKeyValueString))) {
+                filters.push(`id.eq.${targetProductIdKeyValueString}`);
+            }
+
+            const { error: deleteError } = await db
+                .from("products")
+                .delete()
+                .or(filters.join(","));
+
+            if (deleteError) {
+                console.error("Failed to delete product from Supabase:", deleteError.message);
+                SYSTEM_DATABASE.products = previousProducts;
+                SYSTEM_DATABASE.pinnedLeaderboard = previousLeaderboard;
+                SYSTEM_DATABASE.adminSlot = previousAdminSlot;
+                showTopRightToast("Database delete failed: " + deleteError.message, "error");
+                return;
+            }
+
+            // 2b. Remove associated image file from 'product-images' storage bucket
+            const imageUrl =
+                targetProduct.coverPhoto ||
+                targetProduct.image_url ||
+                targetProduct.imageUrl ||
+                targetProduct.image ||
+                "";
+            const storagePath =
+                imageUrl && typeof extractProductStoragePath === "function"
+                    ? extractProductStoragePath(imageUrl)
+                    : null;
+
+            if (storagePath && db.storage) {
+                const { error: storageDeleteError } = await db.storage
+                    .from("product-images")
+                    .remove([storagePath]);
+
+                if (storageDeleteError) {
+                    console.warn(
+                        "Product deleted, but failed to remove image from 'product-images' bucket:",
+                        storageDeleteError.message
+                    );
+                }
+            }
+        }
+
+        // 3. Sync storage, counters, and UI views
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+            renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+            renderMarketplaceProductsDisplayLoop();
+        }
+        if (typeof renderAdminDashboardMetricsCounters === "function") {
+            renderAdminDashboardMetricsCounters();
+        }
+
+        showTopRightToast("Product successfully purged from system inventory storage registers.", "success");
     });
+}
+
+async function deleteProductRecord(productIdTokenKey) {
+    if (!productIdTokenKey) return false;
+
+    if (typeof SYSTEM_DATABASE === "undefined") {
+        window.SYSTEM_DATABASE = { products: [] };
+    }
+    if (!Array.isArray(SYSTEM_DATABASE.products)) {
+        SYSTEM_DATABASE.products = [];
+    }
+
+    // Locate target product in local state before removing
+    const existingProduct = SYSTEM_DATABASE.products.find(
+        p => p && (p.pid === productIdTokenKey || String(p.id) === String(productIdTokenKey))
+    );
+
+    const previousProducts = [...SYSTEM_DATABASE.products];
+
+    // 1. Remove immediately from local in-memory list
+    SYSTEM_DATABASE.products = SYSTEM_DATABASE.products.filter(
+        p => p && p.pid !== productIdTokenKey && String(p.id) !== String(productIdTokenKey)
+    );
+
+    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+        syncPlatformDatabaseStateToWebStorage();
+    }
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (db) {
+        try {
+            const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+            const targetPid = existingProduct && existingProduct.pid ? existingProduct.pid : productIdTokenKey;
+            const targetUuid =
+                existingProduct && existingProduct.id && uuidRegex.test(String(existingProduct.id))
+                    ? existingProduct.id
+                    : uuidRegex.test(String(productIdTokenKey))
+                      ? productIdTokenKey
+                      : null;
+
+            let query = db.from("products").delete();
+
+            if (existingProduct && existingProduct.pid) {
+                query = query.eq("pid", targetPid);
+            } else if (targetUuid) {
+                query = query.eq("id", targetUuid);
+            } else {
+                query = query.eq("pid", targetPid);
+            }
+
+            const { error } = await query;
+
+            if (error) {
+                console.error("Failed to delete product from Supabase:", error.message);
+                // Roll back local state if remote delete failed
+                SYSTEM_DATABASE.products = previousProducts;
+                if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+                    syncPlatformDatabaseStateToWebStorage();
+                }
+                return false;
+            }
+        } catch (err) {
+            console.error("Error deleting product:", err.message);
+            SYSTEM_DATABASE.products = previousProducts;
+            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+                syncPlatformDatabaseStateToWebStorage();
+            }
+            return false;
+        }
+    }
+
+    // 2. Refresh active UI displays if present
+    if (typeof renderMarketplaceProductsDisplayLoop === "function") {
+        renderMarketplaceProductsDisplayLoop();
+    }
+    if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+        renderAccountInventoryLedgerManagementDashboardGrid();
+    }
+
+    return true;
+}
+
+async function handleDeleteProductClick(productIdTokenKey, productTitle = "this product") {
+    const confirmed = window.confirm(`Delete "${productTitle}"? This action cannot be undone.`);
+    if (!confirmed) return;
+
+    const deleted = await deleteProductRecord(productIdTokenKey);
+    if (!deleted) {
+        alert("Could not delete the product. Check your connection or permissions and try again.");
+    }
 }
 
 /**
@@ -6316,3 +6958,4 @@ function renderSubPrompts(category) {
 function closePromptChatOverlay() {
     document.getElementById('prompt-chat-overlay-aipage').classList.add('hidden-node-aipage');
 }
+
