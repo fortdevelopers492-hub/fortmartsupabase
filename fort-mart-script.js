@@ -1360,6 +1360,47 @@ async function executeFinalizeAccountRegistrationPipelineSubmission() {
     closeActiveModalDirectly('auth-modal');
     document.getElementById("welcome-modal").classList.add("active");
     renderMarketplaceProductsDisplayLoop();
+    finalizeSuccessfulAuthenticationSequence(activeUserObj);
+}
+
+async function fetchForgotPasswordUserFromSupabase(dialingCode, identifier) {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        throw new Error("Supabase client is not initialized.");
+    }
+
+    const { data, error } = await db
+        .from("users")
+        .select("*")
+        .eq("dialing_code", dialingCode)
+        .ilike("identifier_text", identifier)
+        .limit(1);
+
+    if (error) {
+        throw new Error("Failed to fetch user from Supabase: " + error.message);
+    }
+
+    return data && data.length > 0 ? data[0] : null;
+}
+
+async function saveUpdatedPasswordToSupabaseSecretKey(uid, newPassword) {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        throw new Error("Supabase client is not initialized.");
+    }
+
+    const { data, error } = await db
+        .from("users")
+        .update({ secret_key: newPassword })
+        .eq("uid", uid)
+        .select()
+        .single();
+
+    if (error) {
+        throw new Error("Failed to save secret_key to Supabase: " + error.message);
+    }
+
+    return data;
 }
 
 function renderForgotPasswordModalWorkflow() {
@@ -1395,23 +1436,29 @@ async function executeValidateForgotPasswordStepOnePipelineTrace() {
     const rawId = document.getElementById("forgot-id").value.trim();
     const errorNode = document.getElementById("err-forgot-step1-feedback");
     const nextBtn = document.getElementById("btn-forgot-step1-next");
-    
+
     errorNode.classList.add("hidden-node");
     errorNode.innerText = "";
 
-    const accountMatch = SYSTEM_DATABASE.users.find(u => 
-        u.dialingCode === code && 
-        u.identifierText.toLowerCase() === rawId.toLowerCase()
-    );
-    if(!accountMatch) {
+    let accountMatch = null;
+    try {
+        accountMatch = await fetchForgotPasswordUserFromSupabase(code, rawId);
+    } catch (err) {
+        console.error(err);
+        errorNode.innerText = "Unable to verify account right now. Please try again.";
+        errorNode.classList.remove("hidden-node");
+        return;
+    }
+
+    if (!accountMatch) {
         errorNode.innerText = "No structural match trace discovered checking records configuration baseline arrays.";
         errorNode.classList.remove("hidden-node");
         return;
     }
-    
+
     SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetUid = accountMatch.uid;
-    SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetEmail = accountMatch.identifierText;
-    SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetName = accountMatch.identityName || "User";
+    SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetEmail = accountMatch.identifier_text;
+    SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetName = accountMatch.identity_name || "User";
 
     if (nextBtn) nextBtn.disabled = true;
     await sendForgotPasswordEmailJsOtpWorkflow(true);
@@ -1645,30 +1692,25 @@ async function executeCommitNewPasswordToSystemDatabase() {
     const p2 = document.getElementById("forgot-newpass-2").value;
     const errorNode = document.getElementById("err-forgot-newpass-feedback");
     errorNode.classList.add("hidden-node");
-    
+
     if (p1 !== p2) {
         errorNode.innerText = "Password structural mismatch discovered checking confirmation fields.";
         errorNode.classList.remove("hidden-node");
         return;
     }
-    
+
     if (p1.length < 6 || !/[A-Z]/.test(p1) || !/[a-z]/.test(p1) || !/[0-9]/.test(p1) || !/[^A-Za-z0-9]/.test(p1)) {
         errorNode.innerText = "Password must have at least one uppercase letter, one lowercase letter, one symbol, one number and be at least six characters.";
         errorNode.classList.remove("hidden-node");
         return;
     }
-    
+
     const targetUid = SIGNUP_WIZARD_TEMPORARY_OBJECT.resetTargetUid;
+    let updatedUser;
 
-    // Overwrite and update secret_key field in Supabase 'users' table
-    const { data: updatedUser, error: updateError } = await supabase
-        .from('users')
-        .update({ secret_key: p1 })
-        .eq('uid', targetUid)
-        .select()
-        .single();
-
-    if (updateError) {
+    try {
+        updatedUser = await saveUpdatedPasswordToSupabaseSecretKey(targetUid, p1);
+    } catch (updateError) {
         console.error("Error updating secret_key in Supabase:", updateError.message);
         errorNode.innerText = "Failed to update password: " + updateError.message;
         errorNode.classList.remove("hidden-node");
@@ -1690,6 +1732,7 @@ async function executeCommitNewPasswordToSystemDatabase() {
     closeActiveModalDirectly('auth-modal');
     document.getElementById("welcome-modal").classList.add("active");
     renderMarketplaceProductsDisplayLoop();
+    finalizeSuccessfulAuthenticationSequence(clientUserObj);
 }
 
 /**
@@ -2400,31 +2443,6 @@ window.addEventListener("DOMContentLoaded", () => {
     handleProductUrlRouting();
 });
 
-/**
- * Action execution function modifying pin placement parameter assignments fields on target listings 
- */
-function executeToggleProductPinState(productIdKey) {
-    if (!SYSTEM_DATABASE.pinnedLeaderboard) {
-        SYSTEM_DATABASE.pinnedLeaderboard = [];
-    }
-    
-    const indexLocation = SYSTEM_DATABASE.pinnedLeaderboard.indexOf(productIdKey);
-    
-    if (indexLocation > -1) {
-        // Product is pinned: unpin it by removing it from leaderboard
-        SYSTEM_DATABASE.pinnedLeaderboard.splice(indexLocation, 1);
-    } else {
-        // Product is not pinned: append it to leaderboard if slots are available
-        if (SYSTEM_DATABASE.pinnedLeaderboard.length >= 20) {
-            showTopRightToast("Administrative Action Blocked: The leaderboard has hit its maximum limit of 20 slots.", "error");
-            return;
-        }
-        SYSTEM_DATABASE.pinnedLeaderboard.push(productIdKey);
-    }
-
-    // Sync modifications down into data storage layer configurations
-    administrativeSaveAndRefreshDisplay(productIdKey);
-}
 
 /**
  * Instantiates or ensures structural existence of leaderboard modal window frames
@@ -2569,22 +2587,6 @@ async function loadAdminSlotFromSupabase() {
 
     SYSTEM_DATABASE.adminSlot = data?.admin_slot || null;
     return SYSTEM_DATABASE.adminSlot;
-}
-
-async function executeToggleProductPinState(productIdKey) {
-  if (!Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard)) {
-    SYSTEM_DATABASE.pinnedLeaderboard = [];
-  }
-
-  const existingIndex = SYSTEM_DATABASE.pinnedLeaderboard.indexOf(productIdKey);
-  if (existingIndex !== -1) {
-    SYSTEM_DATABASE.pinnedLeaderboard.splice(existingIndex, 1);
-  } else {
-    SYSTEM_DATABASE.pinnedLeaderboard.push(productIdKey);
-  }
-
-  administrativeSaveAndRefreshDisplay(productIdKey);
-  await syncAllLeaderboardSlotsToSupabase();
 }
 
 async function toggleAdminExclusiveSlotState(pid) {
@@ -4348,54 +4350,117 @@ async function updateProfileAvatar(fileOrBase64) {
     }
 }
 
+function ensureLeaderboardSlotState() {
+    if (typeof SYSTEM_DATABASE === "undefined") {
+        window.SYSTEM_DATABASE = {};
+    }
+    if (!Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard) || SYSTEM_DATABASE.pinnedLeaderboard.length !== 20) {
+        const existingPins = Array.isArray(SYSTEM_DATABASE.pinnedLeaderboard) ? SYSTEM_DATABASE.pinnedLeaderboard : [];
+        SYSTEM_DATABASE.pinnedLeaderboard = Array.from({ length: 20 }, (_, i) => existingPins[i] || null);
+    }
+    if (!Array.isArray(SYSTEM_DATABASE.slotMetadata) || SYSTEM_DATABASE.slotMetadata.length !== 20) {
+        const existingMeta = Array.isArray(SYSTEM_DATABASE.slotMetadata) ? SYSTEM_DATABASE.slotMetadata : [];
+        SYSTEM_DATABASE.slotMetadata = Array.from({ length: 20 }, (_, i) => ({
+            expirationTime: existingMeta[i]?.expirationTime ?? null,
+            autoRenew: existingMeta[i]?.autoRenew !== undefined ? Boolean(existingMeta[i].autoRenew) : true,
+            previousOwnerUid: existingMeta[i]?.previousOwnerUid ?? null
+        }));
+    }
+}
+
 async function loadLeaderboardFromSupabase() {
-    const db = getSupabaseClient();
+    ensureLeaderboardSlotState();
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
     if (!db) return;
 
     const { data, error } = await db
-        .from('leaderboard_slots')
-        .select('*')
-        .order('slot_index', { ascending: true });
+        .from("leaderboard_slots")
+        .select("*")
+        .order("slot_index", { ascending: true });
 
     if (error) {
         console.error("Error loading leaderboard slots:", error.message);
         return;
     }
 
-    // Reconstruct your arrays from database rows
     SYSTEM_DATABASE.pinnedLeaderboard = Array(20).fill(null);
-    SYSTEM_DATABASE.slotMetadata = Array(20).fill(null);
+    SYSTEM_DATABASE.slotMetadata = Array.from({ length: 20 }, () => ({
+        expirationTime: null,
+        autoRenew: true,
+        previousOwnerUid: null
+    }));
 
-    data.forEach(row => {
-        SYSTEM_DATABASE.pinnedLeaderboard[row.slot_index] = row.product_pid;
-        SYSTEM_DATABASE.slotMetadata[row.slot_index] = {
-            expirationTime: row.expiration_time ? Number(row.expiration_time) : null,
-            autoRenew: row.auto_renew,
-            previousOwnerUid: row.previous_owner_uid
-        };
+    (data || []).forEach(row => {
+        const idx = Number(row.slot_index);
+        if (Number.isInteger(idx) && idx >= 0 && idx < 20) {
+            SYSTEM_DATABASE.pinnedLeaderboard[idx] = row.product_pid || null;
+            SYSTEM_DATABASE.slotMetadata[idx] = {
+                expirationTime: row.expiration_time ? Number(row.expiration_time) : null,
+                autoRenew: row.auto_renew !== undefined ? Boolean(row.auto_renew) : true,
+                previousOwnerUid: row.previous_owner_uid || null
+            };
+        }
     });
+
+    if (typeof executeSystemicSubscriptionExpirationLifecycleCheck === "function") {
+        executeSystemicSubscriptionExpirationLifecycleCheck();
+    }
 }
 
 async function syncLeaderboardSlotToSupabase(slotIndex) {
-    const db = getSupabaseClient();
-    if (!db) return;
+    ensureLeaderboardSlotState();
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= 20) return;
 
-    const productPid = SYSTEM_DATABASE.pinnedLeaderboard[slotIndex];
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        console.error("Supabase client is not ready yet.");
+        return;
+    }
+
+    const productPid = SYSTEM_DATABASE.pinnedLeaderboard[slotIndex] || null;
     const meta = SYSTEM_DATABASE.slotMetadata[slotIndex];
 
     const { error } = await db
-        .from('leaderboard_slots')
-        .update({
-            product_pid: productPid,
-            expiration_time: meta.expirationTime,
-            auto_renew: meta.autoRenew,
-            previous_owner_uid: meta.previousOwnerUid
-        })
-        .eq('slot_index', slotIndex);
+        .from("leaderboard_slots")
+        .upsert(
+            {
+                slot_index: slotIndex,
+                product_pid: productPid,
+                expiration_time: meta.expirationTime,
+                auto_renew: Boolean(meta.autoRenew),
+                previous_owner_uid: meta.previousOwnerUid || null
+            },
+            { onConflict: "slot_index" }
+        );
 
     if (error) {
         console.error(`Failed to sync slot #${slotIndex} to Supabase:`, error.message);
     }
+}
+
+async function executeToggleProductPinState(productIdKey) {
+    ensureLeaderboardSlotState();
+    const list = SYSTEM_DATABASE.pinnedLeaderboard;
+    const existingIndex = list.indexOf(productIdKey);
+
+    if (existingIndex !== -1) {
+        list[existingIndex] = null;
+        administrativeSaveAndRefreshDisplay(productIdKey);
+        await syncLeaderboardSlotToSupabase(existingIndex);
+        return;
+    }
+
+    const freeIndex = list.findIndex(pid => !pid);
+    if (freeIndex === -1) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Leaderboard has reached its maximum limit of 20 slots.", "error");
+        }
+        return;
+    }
+
+    list[freeIndex] = productIdKey;
+    administrativeSaveAndRefreshDisplay(productIdKey);
+    await syncLeaderboardSlotToSupabase(freeIndex);
 }
 
 // Cleaned pricing matrix matching exactly 20 slots from your specifications
@@ -4496,13 +4561,15 @@ if (!SYSTEM_DATABASE.slotMetadata) {
 }
 
 function renderLeaderboardInterfaceSectionInSettings(parentElementContainer) {
+    ensureLeaderboardSlotState();
+
     let existingSubSection = document.getElementById("settings-leaderboard-sub-container");
     if (existingSubSection) existingSubSection.remove();
 
     const subSectionNode = document.createElement("div");
     subSectionNode.id = "settings-leaderboard-sub-container";
     subSectionNode.className = "leaderboard-settings-section";
-    
+
     subSectionNode.innerHTML = `
         <h3 style="margin-bottom: 4px; color: var(--fort-blue-dark);">🏆 Global Leaderboard Subscription Slots</h3>
         <p style="font-size: 0.8rem; color: var(--fort-gray-slate); margin-bottom: 12px;">Review positioning slots, check real-time availability states or manage active subscriptions.</p>
@@ -4513,8 +4580,8 @@ function renderLeaderboardInterfaceSectionInSettings(parentElementContainer) {
     const targetStackGrid = document.getElementById("settings-slots-stack-target");
     const leaderboard = SYSTEM_DATABASE.pinnedLeaderboard;
     const metadata = SYSTEM_DATABASE.slotMetadata;
-    const currentUserId = APP_STATE.currentUser.uid;
-    const isAdmin = (currentUserId === 'admin');
+    const currentUserId = APP_STATE?.currentUser?.uid;
+    const isAdmin = currentUserId === "admin";
     const now = Date.now();
 
     for (let idx = 0; idx < 20; idx++) {
@@ -4523,57 +4590,56 @@ function renderLeaderboardInterfaceSectionInSettings(parentElementContainer) {
         const slotMeta = metadata[idx];
         const slotPrice = LEADERBOARD_SLOT_PRICES[idx];
 
-        let inlineColorStyle = "background: #f4f6f9; border-left: 5px solid #ccc;"; 
+        let inlineColorStyle = "background: #f4f6f9; border-left: 5px solid #ccc;";
         let slotStatusLabelText = `Available Vacant Slot — ${formatToNaira(slotPrice)}`;
         let operationalActionButtonHTML = `<button class="btn-blue" style="padding: 6px 12px; font-size:0.75rem;" onclick="initiateSlotSubscriptionPurchaseSequence(${idx})">Buy Slot</button>`;
 
-        const isExpired = slotMeta.expirationTime && now > slotMeta.expirationTime;
+        const isExpired = Boolean(slotMeta.expirationTime && now > slotMeta.expirationTime);
         const gracePeriodEnd = slotMeta.expirationTime ? slotMeta.expirationTime + (24 * 60 * 60 * 1000) : null;
-        const isInGracePeriod = isExpired && gracePeriodEnd && now <= gracePeriodEnd;
+        const isInGracePeriod = Boolean(isExpired && gracePeriodEnd && now <= gracePeriodEnd);
 
-        // Check ownership context safely via metadata tracking or the pinned items mapping setup
-        const isActuallyOwned = linkedProduct || (slotMeta.expirationTime && !isExpired);
+        const isActuallyOwned = Boolean(linkedProduct || (slotMeta.expirationTime && !isExpired));
         const ownerUid = linkedProduct ? linkedProduct.ownerUid : slotMeta.previousOwnerUid;
-        const isUserOwner = (ownerUid === currentUserId);
+        const isUserOwner = Boolean(ownerUid && ownerUid === currentUserId);
 
         if (isActuallyOwned && !isExpired) {
             const ownerAccount = SYSTEM_DATABASE.users.find(u => u.uid === ownerUid);
             const ownerDisplayName = ownerAccount ? (ownerAccount.businessName || ownerAccount.identityName) : "Unknown Vendor";
-            
+
             if (isUserOwner) {
                 inlineColorStyle = "background: #e3f2fd; border-left: 5px solid var(--fort-blue-primary);";
-                slotStatusLabelText = `Occupied by You (Expires: ${new Date(slotMeta.expirationTime).toLocaleDateString()})`;
+                slotStatusLabelText = slotMeta.expirationTime
+                    ? `Occupied by You (Expires: ${new Date(slotMeta.expirationTime).toLocaleDateString()})`
+                    : "Occupied by You";
                 operationalActionButtonHTML = `
                     <div style="display:flex; gap:6px;">
                         <button class="btn-blue" style="padding: 6px 12px; font-size:0.75rem;" onclick="launchManageSlotModal(${idx})">Manage Slot</button>
                         <button class="btn-danger" style="padding: 6px 12px; font-size:0.75rem; background:crimson; color:white; border:none; border-radius:4px;" onclick="cancelActiveSlotSubscription(${idx})">Cancel</button>
                     </div>`;
             } else {
-                // RULE: If a slot is owned by a user and another user views it, the slot should be grey and show no buttons, just unavailable[cite: 1]
                 inlineColorStyle = "background: #e0e0e0; border-left: 5px solid #9e9e9e; opacity: 0.75; color: #616161;";
                 slotStatusLabelText = `Occupied by: ${ownerDisplayName} — Unavailable`;
-                operationalActionButtonHTML = isAdmin ? `<button class="btn-gray" style="padding: 6px 12px; font-size:0.75rem; color: red;" onclick="cancelActiveSlotSubscription(${idx})">Force Evict</button>` : '';
+                operationalActionButtonHTML = isAdmin
+                    ? `<button class="btn-gray" style="padding: 6px 12px; font-size:0.75rem; color: red;" onclick="cancelActiveSlotSubscription(${idx})">Force Evict</button>`
+                    : "";
             }
         } else if (isInGracePeriod) {
-            // RULE: Grace period of 24 hours logic if auto-renew is not on and user didn't renew[cite: 1]
             if (isUserOwner) {
-                // Showing red on the user's list[cite: 1]
                 inlineColorStyle = "background: #ffebee; border-left: 5px solid #ef5350; color: #c62828;";
                 slotStatusLabelText = `Your subscription expired! 24h Grace Period Active — ${formatToNaira(slotPrice)}`;
                 operationalActionButtonHTML = `<button class="btn-danger" style="background:#d32f2f; color:white; padding: 6px 12px; font-size:0.75rem;" onclick="initiateSlotSubscriptionPurchaseSequence(${idx})">Renew Now</button>`;
             } else {
-                // Still unavailable color and indicator for others[cite: 1]
                 inlineColorStyle = "background: #e0e0e0; border-left: 5px solid #9e9e9e; opacity: 0.6; color: #616161;";
-                slotStatusLabelText = `Unavailable (In Grace Period Renewal window)`;
-                operationalActionButtonHTML = '';
+                slotStatusLabelText = "Unavailable (In Grace Period Renewal window)";
+                operationalActionButtonHTML = "";
             }
-        } else {
-            if (isExpired && !isInGracePeriod && slotMeta.previousOwnerUid) {
-                // Cleanup out of bounds records automatically
-                leaderboard[idx] = null;
-                const oldOwner = slotMeta.previousOwnerUid;
-                slotMeta.previousOwnerUid = null;
-                slotMeta.expirationTime = null;
+        } else if (isExpired && !isInGracePeriod && slotMeta.previousOwnerUid) {
+            const oldOwner = slotMeta.previousOwnerUid;
+            leaderboard[idx] = null;
+            slotMeta.previousOwnerUid = null;
+            slotMeta.expirationTime = null;
+            syncLeaderboardSlotToSupabase(idx);
+            if (typeof sendFortMartAdminSystemNotification === "function") {
                 sendFortMartAdminSystemNotification(oldOwner, "Your 24-hour grace renewal period has expired. The slot is now publicly available.");
             }
         }
@@ -4583,7 +4649,7 @@ function renderLeaderboardInterfaceSectionInSettings(parentElementContainer) {
         slotCardElement.innerHTML = `
             <div>
                 <strong style="font-size: 0.9rem;">Slot Position #${idx + 1}</strong>
-                <div style="font-size: 0.78rem; margin-top: 2px;">${slotStatusLabelText} ${linkedProduct && !isExpired ? `(${linkedProduct.name})` : ''}</div>
+                <div style="font-size: 0.78rem; margin-top: 2px;">${slotStatusLabelText} ${linkedProduct && !isExpired ? `(${linkedProduct.name})` : ""}</div>
             </div>
             <div>${operationalActionButtonHTML}</div>
         `;
@@ -4719,31 +4785,33 @@ function executeActualPaystackIframePopRuntime(slotIndex) {
 }
 
 async function processPaystackPaymentSuccess(slotIndex) {
+    ensureLeaderboardSlotState();
     const now = Date.now();
-    const oneMonthDurationMs = 30 * 24 * 60 * 60 * 1000; // RULE: Valid for only one month[cite: 1]
-    
+    const oneMonthDurationMs = 30 * 24 * 60 * 60 * 1000;
+
     SYSTEM_DATABASE.slotMetadata[slotIndex].expirationTime = now + oneMonthDurationMs;
     SYSTEM_DATABASE.slotMetadata[slotIndex].previousOwnerUid = APP_STATE.currentUser.uid;
-    
-    // Sync the updated slot metadata state to your Supabase cloud table
+
     await syncLeaderboardSlotToSupabase(slotIndex);
 
-    // RULE: Anytime successful payment is made, send message by admin indicating purchase was successful[cite: 1]
-    sendFortMartAdminSystemNotification(
-        APP_STATE.currentUser.uid, 
-        `Payment Successful! You have successfully acquired Leaderboard Slot Position #${slotIndex + 1}. Subscription valid for 1 month.`
-    );
+    if (typeof sendFortMartAdminSystemNotification === "function") {
+        sendFortMartAdminSystemNotification(
+            APP_STATE.currentUser.uid,
+            `Payment Successful! You have successfully acquired Leaderboard Slot Position #${slotIndex + 1}. Subscription valid for 1 month.`
+        );
+    }
 
     showTopRightToast("Transaction authenticated cleanly by Paystack! Opening product allocation tools...", "success");
     launchManageSlotModal(slotIndex);
 }
 
-// RULE: The manage slot should prompt a modal where you can toggle auto-renew and change the product linked to the slot[cite: 1]
 function launchManageSlotModal(slotIndex) {
+    ensureLeaderboardSlotState();
     let existingModal = document.getElementById("manage-slot-allocation-modal");
     if (existingModal) existingModal.remove();
 
     const leaderboard = SYSTEM_DATABASE.pinnedLeaderboard;
+    const slotMeta = SYSTEM_DATABASE.slotMetadata[slotIndex];
     const activeProductId = leaderboard[slotIndex];
 
     const userOwnedProducts = SYSTEM_DATABASE.products.filter(p => p.ownerUid === APP_STATE.currentUser.uid);
@@ -4755,8 +4823,8 @@ function launchManageSlotModal(slotIndex) {
 
     let dropdownSelectionHTML = `<option value="">-- No Product Assigned (Vacant) --</option>`;
     if (unpinnedAvailableProducts.length > 0) {
-        dropdownSelectionHTML += unpinnedAvailableProducts.map(p => 
-            `<option value="${p.pid}" ${p.pid === activeProductId ? 'selected' : ''}>${p.name} [ID: ${p.pid}]</option>`
+        dropdownSelectionHTML += unpinnedAvailableProducts.map(p =>
+            `<option value="${p.pid}" ${p.pid === activeProductId ? "selected" : ""}>${p.name} [ID: ${p.pid}]</option>`
         ).join("");
     }
 
@@ -4764,15 +4832,20 @@ function launchManageSlotModal(slotIndex) {
         <div class="modal-box rounded-rect" style="padding: 24px; max-width: 450px; width: 100%; background: white; border-radius: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.15);">
             <h3>⚙️ Manage Leaderboard Slot #${slotIndex + 1}</h3>
             <p style="margin-bottom:14px; font-size:0.85rem; color:var(--fort-gray-slate);">Assign an item post entry directly to this slot, or change assignments.</p>
-            
-            <div class="form-input-container" style="margin-bottom:16px;">
+
+            <div class="form-input-container" style="margin-bottom:14px;">
                 <label style="font-weight: 600; display:block; margin-bottom:4px;">Active Associated Product</label>
                 <select id="slot-product-mapping-dropdown" class="form-field-control" style="width:100%; padding:8px;">
                     ${dropdownSelectionHTML}
                 </select>
             </div>
 
-            <div style="margin-top:12px; font-size:0.8rem; color:var(--fort-gray-slate);">
+            <div style="display:flex; align-items:center; gap:8px; margin-bottom:12px;">
+                <input type="checkbox" id="slot-autorenew-checkbox" ${slotMeta.autoRenew ? "checked" : ""}>
+                <label for="slot-autorenew-checkbox" style="font-size:0.84rem; cursor:pointer;">Enable Auto-Renew for this slot</label>
+            </div>
+
+            <div style="margin-top:8px; font-size:0.8rem; color:var(--fort-gray-slate);">
                 * Note: A product can occupy exactly one slot context at any given time.
             </div>
 
@@ -4786,7 +4859,9 @@ function launchManageSlotModal(slotIndex) {
 }
 
 async function saveSlotAllocationSettingsMapping(slotIndex) {
+    ensureLeaderboardSlotState();
     const selectedProductId = document.getElementById("slot-product-mapping-dropdown").value;
+    const autoRenewToggle = document.getElementById("slot-autorenew-checkbox");
 
     if (selectedProductId === "") {
         SYSTEM_DATABASE.pinnedLeaderboard[slotIndex] = null;
@@ -4801,7 +4876,10 @@ async function saveSlotAllocationSettingsMapping(slotIndex) {
         showTopRightToast("Leaderboard slot mapping criteria update applied successfully!", "success");
     }
 
-    // Sync the updated slot mapping state to your Supabase cloud table
+    if (autoRenewToggle) {
+        SYSTEM_DATABASE.slotMetadata[slotIndex].autoRenew = Boolean(autoRenewToggle.checked);
+    }
+
     await syncLeaderboardSlotToSupabase(slotIndex);
 
     const modalElement = document.getElementById("manage-slot-allocation-modal");
@@ -4812,16 +4890,15 @@ async function saveSlotAllocationSettingsMapping(slotIndex) {
 }
 
 function cancelActiveSlotSubscription(slotIndexPositionId) {
-    if (!SYSTEM_DATABASE.pinnedLeaderboard) return;
-    
+    ensureLeaderboardSlotState();
+
     displayConfirmationModalOverlayAction("Are you sure you want to cancel this slot positioning subscription setup?", async () => {
         SYSTEM_DATABASE.pinnedLeaderboard[slotIndexPositionId] = null;
         SYSTEM_DATABASE.slotMetadata[slotIndexPositionId].expirationTime = null;
         SYSTEM_DATABASE.slotMetadata[slotIndexPositionId].previousOwnerUid = null;
-        
-        // Sync the cleared slot state to your Supabase cloud table
+
         await syncLeaderboardSlotToSupabase(slotIndexPositionId);
-        
+
         administrativeSaveAndRefreshDisplay();
         renderAccountInventoryLedgerManagementDashboardGrid();
         showTopRightToast("Subscription terminated successfully.", "success");
@@ -4888,86 +4965,6 @@ function displayConfirmationModalOverlayAction(messageStringText, callbackFuncti
     });
 }
 
-/** Ratings Interactive Node Matrix Parameters Assignment Management Loop Routines Controllers Elements */
-let LOCAL_INTERACTIVE_SESSION_STAR_RATING_SELECTION_SCORE_INTEGER = 0;
-function setInteractiveStarScoreRating(selectedScoreInteger) {
-    LOCAL_INTERACTIVE_SESSION_STAR_RATING_SELECTION_SCORE_INTEGER = selectedScoreInteger;
-    const standardStarsSpanElementsCollectionNodes = document.getElementById("star-input-interactive-row").children;
-    
-    for(let idx = 0; idx < 5; idx++) {
-        if(idx < selectedScoreInteger) {
-             standardStarsSpanElementsCollectionNodes[idx].style.color = "#ffb300"; // highlighted operational golden amber color rating node status
-        } else {
-             standardStarsSpanElementsCollectionNodes[idx].style.color = "var(--fort-gray-border)";
-        }
-    }
-}
-
-function submitPlatformFeedbackToAdminChannel() {
-    const feedbackNoteTextVal = document.getElementById("txt-feedback-input-box").value.trim();
-    if(feedbackNoteTextVal === "" || LOCAL_INTERACTIVE_SESSION_STAR_RATING_SELECTION_SCORE_INTEGER === 0) {
-        alert("Platform structural execution exception report error warning notice tracker: Input structural forms components fields values matrix columns maps arrays entries metrics checks mandates score ratings parameters assignment and non-blank narrative feedback logs entries values before pipeline validation processing runs loops controls.");
-        return;
-    }
-    
-    const operationalFeedbackReportFormPackagePayloadNode = {
-        fid: "feedback_" + Date.now(),
-        userUid: APP_STATE.currentUser ? APP_STATE.currentUser.uid : "anonymous_session_user_node",
-        score: LOCAL_INTERACTIVE_SESSION_STAR_RATING_SELECTION_SCORE_INTEGER,
-        note: feedbackNoteTextVal,
-        timestamp: new Date().toISOString()
-    };
-    
-    SYSTEM_DATABASE.platformFeedback.push(operationalFeedbackReportFormPackagePayloadNode);
-    syncPlatformDatabaseStateToWebStorage();
-    
-    document.getElementById("txt-feedback-input-box").value = "";
-    setInteractiveStarScoreRating(0);
-    
-    alert("System Administration Platform Channel Message Broadcast Response Gateway: Form framework telemetry package parsing evaluated, tracked, processed, compiled, and dispatched safely into admin monitoring arrays channels queues data blocks layers pipeline parameters models metrics values logs records indices.");
-}
-
-function openAdminAddSuiteSiteModal() {
-    const modalTargetNode = document.getElementById("auth-modal-content");
-    modalTargetNode.innerHTML = `
-        <h3>[Privileged Admin Link Integration Switch Command Node Framework]</h3>
-        <div class="form-input-container margin-top-sm">
-            <label>Network Suite Platform Platform Entity Label Label Display Name:</label>
-            <input type="text" id="adm-suite-name" class="form-field-control" placeholder="Enter entity system label name string text properties value">
-        </div>
-        <div class="form-input-container">
-            <label>Network Suite Profile Core Operational Context Purpose Summary Note Narrative Block Properties Column:</label>
-            <input type="text" id="adm-suite-info" class="form-field-control" placeholder="Brief descriptive metadata tracking framework alignment syntax values properties parameters">
-        </div>
-        <div class="form-input-container">
-            <label>Uniform Resource Locator System Endpoint Routing Target Channel URL Link Address Syntax String Path Structure Context:</label>
-            <input type="text" id="adm-suite-url" class="form-field-control" placeholder="https://example-suite-node.fort.net">
-        </div>
-        <div class="btn-group">
-            <button onclick="closeActiveModalDirectly('auth-modal')" class="btn-gray">Discard Link Record</button>
-            <button onclick="executeAdminPipelineSaveNewSuiteEntityLinkNodeRecordRowItem()" class="btn-blue">Publish Network Node Entity Link</button>
-        </div>
-    `;
-    document.getElementById("auth-modal").classList.add("active");
-}
-
-function executeAdminPipelineSaveNewSuiteEntityLinkNodeRecordRowItem() {
-    const name = document.getElementById("adm-suite-name").value.trim();
-    const info = document.getElementById("adm-suite-info").value.trim();
-    const url = document.getElementById("adm-suite-url").value.trim();
-    
-    if(name === "" || info === "" || url === "") {
-        alert("Admin Exception Intercept Report Notification Error Trace Summary Log Warning Pointer Alert Struct: Missing tracking properties baseline parameters metrics columns items records matrix fields checks indices data values mapping configuration models rules parameters keys pointers elements.");
-        return;
-    }
-    
-    SYSTEM_DATABASE.networkSuiteEntities.push({ siteId: "s_" + Date.now(), logo: "", name: name, info: info, url: url });
-    syncPlatformDatabaseStateToWebStorage();
-    closeActiveModalDirectly('auth-modal');
-    populateNetworkSuiteExtensionsDisplayView();
-    alert("Admin Framework Master Ledger Synchronization Engine: Added entity block safely.");
-}
-
 /**
  * Privileged Platform System Monitoring Operations Analytics Calculation Metrics Control Module Subsystem
  */
@@ -5007,110 +5004,179 @@ function executeFilteringSettingsContentPaneRowsNodesDisplay(searchQueryStringTe
  * Detailed Profile Presentation Context Overlay Summary Modal Processing Architecture Engine
  * Renders extended data layouts, business certificates, metrics parameters, and product lists for a given user profile.
  */
-function launchDetailedUserProfileContextOverlaySummaryModal(userIdTokenKeyParameterValue, pushHistory = true) {
-    const targetUserObjMatchRecord = SYSTEM_DATABASE.users.find(u => u.uid === userIdTokenKeyParameterValue || u.id === userIdTokenKeyParameterValue);
+async function saveAdminVerificationStatusToSupabase(targetUserRecord, nextStatus) {
+    const normalizedStatus = nextStatus === 'verified' ? 'verified' : 'unverified';
+    const db = typeof getSupabaseClient === 'function' ? getSupabaseClient() : null;
+
+    if (!db) {
+        if (typeof showTopRightToast === 'function') {
+            showTopRightToast("Supabase client is not ready yet.", "error");
+        }
+        return false;
+    }
+
+    const uid = targetUserRecord.uid || targetUserRecord.id;
+    if (!uid) {
+        if (typeof showTopRightToast === 'function') {
+            showTopRightToast("Missing user UID for verification update.", "error");
+        }
+        return false;
+    }
+
+    const { data: updatedRow, error } = await db
+        .from('users')
+        .update({ verification_status: normalizedStatus })
+        .eq('uid', uid)
+        .select('uid, verification_status')
+        .maybeSingle();
+
+    if (error) {
+        console.error("Failed to save verification_status to Supabase:", error.message);
+        if (typeof showTopRightToast === 'function') {
+            showTopRightToast("Failed to update verification status: " + error.message, "error");
+        }
+        return false;
+    }
+
+    const savedStatus = (updatedRow && updatedRow.verification_status === 'verified')
+        ? 'verified'
+        : normalizedStatus;
+
+    targetUserRecord.verification_status = savedStatus;
+    targetUserRecord.verificationStatus = savedStatus;
+
+    if (Array.isArray(SYSTEM_DATABASE.users)) {
+        const dbUser = SYSTEM_DATABASE.users.find(
+            u => u.uid === uid || (targetUserRecord.uid && u.uid === targetUserRecord.uid)
+        );
+        if (dbUser) {
+            dbUser.verification_status = savedStatus;
+            dbUser.verificationStatus = savedStatus;
+        }
+    }
+
+    if (typeof renderAdminUsersManagementList === 'function') {
+        renderAdminUsersManagementList();
+    }
+
+    if (typeof showTopRightToast === 'function') {
+        showTopRightToast(`Verification status saved as ${savedStatus.toUpperCase()}.`, "success");
+    }
+
+    return true;
+}
+
+async function launchDetailedUserProfileContextOverlaySummaryModal(userIdTokenKeyParameterValue, pushHistory = true) {
+    const targetUserObjMatchRecord = SYSTEM_DATABASE.users.find(
+        u => u.uid === userIdTokenKeyParameterValue || String(u.id) === String(userIdTokenKeyParameterValue)
+    );
     if (!targetUserObjMatchRecord) return;
+
     const standardModalBodyElementNode = document.getElementById("product-detail-modal-body");
     if (!standardModalBodyElementNode) return;
-    
+
     // 1. Dynamic Page Title Update
     const displayName = targetUserObjMatchRecord.businessName || targetUserObjMatchRecord.identityName || targetUserObjMatchRecord.username || 'User Profile';
     document.title = `${displayName} | Fort Mart`;
 
-    // 2. Dynamic URL Update (FIXED: Checks if parameter is already set to prevent URL resets)
+    // 2. Dynamic URL Update
     if (pushHistory) {
         const targetUid = targetUserObjMatchRecord.uid || targetUserObjMatchRecord.id;
         const currentParams = new URLSearchParams(window.location.search);
-        
-        // Only push new state if the current URL isn't already matching this user's UID
+
         if (currentParams.get('uid') !== String(targetUid)) {
-            const userSlug = typeof createUserSlug === 'function' 
-                ? createUserSlug(displayName) 
-                : typeof createProductSlug === 'function' 
-                    ? createProductSlug(displayName) 
+            const userSlug = typeof createUserSlug === 'function'
+                ? createUserSlug(displayName)
+                : typeof createProductSlug === 'function'
+                    ? createProductSlug(displayName)
                     : displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
-                    
+
             const currentUrl = new URL(window.location.href);
             currentUrl.searchParams.set('user', userSlug);
             currentUrl.searchParams.set('uid', targetUid);
-            
+
             window.history.pushState({ uid: targetUid }, "", currentUrl.toString());
         }
     }
 
-    let subAccountClassificationMetadataDetailsBlockHTML = "";
-    if (targetUserObjMatchRecord.accountType === 'business' || targetUserObjMatchRecord.type === 'business') {
-         subAccountClassificationMetadataDetailsBlockHTML = `
-             <div style="background-color:var(--fort-white-snow); padding:14px; border:1px solid var(--fort-gray-border);" class="rounded-rect margin-top-xs">
-                 <h5 style="text-transform:uppercase; font-size:0.7rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">User's Name and Info</h5>
-                 <p style="font-size:0.95rem; font-weight:700; color:var(--fort-blue-dark); margin-top:4px;">${targetUserObjMatchRecord.businessName || ''}</p>
-                 <p style="font-size:0.88rem; color:var(--fort-blue-primary); line-height:1.4; margin-top:4px;">${targetUserObjMatchRecord.businessInfo || ''}</p>
-             </div> 
-         `;
-    } else {
-         subAccountClassificationMetadataDetailsBlockHTML = `
-             <div style="background-color:var(--fort-white-snow); padding:14px; border:1px solid var(--fort-gray-border);" class="rounded-rect margin-top-xs">
-                 <h5 style="text-transform:uppercase; font-size:0.7rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">User's Name and Info</h5>
-                 <p style="font-size:0.95rem; font-weight:700; color:var(--fort-blue-dark); margin-top:4px;">${targetUserObjMatchRecord.identityName || targetUserObjMatchRecord.username || ''}</p>
-             </div>
-         `;
+    const isAdmin = Boolean(APP_STATE.currentUser && (APP_STATE.currentUser.uid === 'admin' || APP_STATE.currentUser.id === 'admin'));
+
+    // Fetch verification_status directly from Supabase 'users' table for admin view
+    let currentGovernanceStatus = targetUserObjMatchRecord.verification_status || targetUserObjMatchRecord.verificationStatus || 'unverified';
+    if (isAdmin) {
+        const db = typeof getSupabaseClient === 'function' ? getSupabaseClient() : null;
+        if (db) {
+            let query = db.from('users').select('verification_status');
+            if (targetUserObjMatchRecord.uid && targetUserObjMatchRecord.id && String(targetUserObjMatchRecord.uid) !== String(targetUserObjMatchRecord.id)) {
+                query = query.or(`uid.eq.${targetUserObjMatchRecord.uid},id.eq.${targetUserObjMatchRecord.id}`);
+            } else if (targetUserObjMatchRecord.uid) {
+                query = query.eq('uid', targetUserObjMatchRecord.uid);
+            } else {
+                query = query.eq('id', targetUserObjMatchRecord.id);
+            }
+
+            const { data: remoteStatusRow, error: statusError } = await query.maybeSingle();
+            if (statusError) {
+                console.error("Error fetching verification_status from Supabase:", statusError.message);
+            } else if (remoteStatusRow && remoteStatusRow.verification_status) {
+                currentGovernanceStatus = remoteStatusRow.verification_status === 'verified' ? 'verified' : 'unverified';
+                targetUserObjMatchRecord.verification_status = currentGovernanceStatus;
+                targetUserObjMatchRecord.verificationStatus = currentGovernanceStatus;
+            }
+        }
     }
 
-    // --- ADMINISTRATIVE CONTROL LAYER LINKED TO EXECUTEINLINEADMINSAVE ---
+    let subAccountClassificationMetadataDetailsBlockHTML = "";
+    if (targetUserObjMatchRecord.accountType === 'business' || targetUserObjMatchRecord.type === 'business' || targetUserObjMatchRecord.account_type === 'business') {
+        subAccountClassificationMetadataDetailsBlockHTML = `
+            <div style="background-color:var(--fort-white-snow); padding:14px; border:1px solid var(--fort-gray-border);" class="rounded-rect margin-top-xs">
+                <h5 style="text-transform:uppercase; font-size:0.7rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">User's Name and Info</h5>
+                <p style="font-size:0.95rem; font-weight:700; color:var(--fort-blue-dark); margin-top:4px;">${targetUserObjMatchRecord.businessName || targetUserObjMatchRecord.business_name || ''}</p>
+                <p style="font-size:0.88rem; color:var(--fort-blue-primary); line-height:1.4; margin-top:4px;">${targetUserObjMatchRecord.businessInfo || targetUserObjMatchRecord.business_info || ''}</p>
+            </div>
+        `;
+    } else {
+        subAccountClassificationMetadataDetailsBlockHTML = `
+            <div style="background-color:var(--fort-white-snow); padding:14px; border:1px solid var(--fort-gray-border);" class="rounded-rect margin-top-xs">
+                <h5 style="text-transform:uppercase; font-size:0.7rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">User's Name and Info</h5>
+                <p style="font-size:0.95rem; font-weight:700; color:var(--fort-blue-dark); margin-top:4px;">${targetUserObjMatchRecord.identityName || targetUserObjMatchRecord.identity_name || targetUserObjMatchRecord.username || ''}</p>
+            </div>
+        `;
+    }
+
+    // --- SAFE READ-ONLY INFO + VERIFICATION STATUS BOUNDARY (SUPABASE: users.verification_status) ---
     let administrativeControlsInlineHTML = "";
-    if (APP_STATE.currentUser && (APP_STATE.currentUser.uid === 'admin' || APP_STATE.currentUser.id === 'admin')) {
-        const rawVerificationCode = targetUserObjMatchRecord.UserAccountAuthenticationVerificationCode || targetUserObjMatchRecord.verificationCode || 'N/A';
-        const currentGovernanceStatus = targetUserObjMatchRecord.verificationStatus || targetUserObjMatchRecord.status || 'unverified';
-        const currentAccountType = targetUserObjMatchRecord.accountType || targetUserObjMatchRecord.type || 'personal';
-        const registrationContactIdentifier = targetUserObjMatchRecord.identifierText || '';
-        const securityAccessPassword = targetUserObjMatchRecord.secretKey || targetUserObjMatchRecord.password || '';
+    if (isAdmin) {
+        const currentAccountType = targetUserObjMatchRecord.accountType || targetUserObjMatchRecord.account_type || targetUserObjMatchRecord.type || 'personal';
+        const registrationContactIdentifier = targetUserObjMatchRecord.identifierText || targetUserObjMatchRecord.identifier_text || 'N/A';
         const uid = targetUserObjMatchRecord.uid || targetUserObjMatchRecord.id || '';
-        
+
         administrativeControlsInlineHTML = `
             <div style="margin-top:12px; margin-bottom:12px; padding:14px; background:#f7fafc; border:1px solid #cbd5e0; border-radius:8px; display:flex; flex-direction:column; gap:10px;">
-                <h5 style="margin:0; text-transform:uppercase; font-size:0.75rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">🛡️ Administrative Console Workspace</h5>
-                
-                <div style="display:flex; gap:8px;">
-                    <div style="flex:1;">
-                        <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Registration Contact (Email / Phone):</span>
-                        <input type="text" id="adm-user-identifier-text" class="form-field-control" style="margin-top:4px; font-family:monospace;" value="${registrationContactIdentifier}">
-                    </div>
-                    <div style="flex:1;">
-                        <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Account Password:</span>
-                        <input type="text" id="adm-user-security-password" class="form-field-control" style="margin-top:4px; font-family:monospace;" value="${securityAccessPassword}">
-                    </div>
-                </div>
+                <h5 style="margin:0; text-transform:uppercase; font-size:0.75rem; color:var(--fort-gray-slate); letter-spacing:0.5px;">🛡️ Administrative Console Workspace (Read-Only Info)</h5>
 
-                <div>
-                    <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Account Signup Authentication Verification Code:</span>
-                    <input type="text" id="UserAccountAuthenticationVerificationCode" class="form-field-control" style="margin-top:4px;" value="${rawVerificationCode}">
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <div style="flex:1; min-width:180px;">
+                        <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Registration Contact:</span>
+                        <div style="margin-top:4px; padding:8px 10px; background:#edf2f7; border-radius:6px; font-family:monospace; font-size:0.85rem; color:#2d3748;">${registrationContactIdentifier}</div>
+                    </div>
+                    <div style="flex:1; min-width:140px;">
+                        <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Account Type:</span>
+                        <div style="margin-top:4px; padding:8px 10px; background:#edf2f7; border-radius:6px; font-size:0.85rem; text-transform:capitalize; color:#2d3748;">${currentAccountType}</div>
+                    </div>
                 </div>
 
                 <div>
                     <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">User ID:</span>
-                    <input type="text" id="UserIdAdminSeen" class="form-field-control" style="margin-top:4px;" value="${uid}" disabled >
+                    <input type="text" id="UserIdAdminSeen" class="form-field-control" style="margin-top:4px;" value="${uid}" disabled>
                 </div>
 
-                <div>
-                    <span style="font-size:0.82rem; color:var(--fort-gray-slate); font-weight:700;">Manage Account Type Privilege:</span>
-                    <select id="adm-change-account-type" class="form-field-control" style="margin-top:4px;">
-                        <option value="personal" ${currentAccountType === 'personal' ? 'selected' : ''}>Personal Account</option>
-                        <option value="business" ${currentAccountType === 'business' ? 'selected' : ''}>Business (Commercial) Account</option>
-                    </select>
-                </div>
-                
                 <div style="font-size:0.82rem; color:var(--fort-blue-dark); margin-top:2px;">
                     Current Status Boundary: <strong id="lbl-inspector-active-status-tag" data-pending-status-value="${currentGovernanceStatus}" style="text-transform:uppercase;">${currentGovernanceStatus}</strong>
                 </div>
-                
+
                 <div class="btn-group" style="margin-top:4px;">
-                    <button class="btn-blue" style="padding:6px 12px; font-size:0.8rem;" onclick="executeInlineAdminSave('${targetUserObjMatchRecord.uid || targetUserObjMatchRecord.id}')">Apply Policy Changes</button>
-                    <button class="btn-gray" style="padding:6px 12px; font-size:0.8rem;" onclick="(() => {
-                        const tag = document.getElementById('lbl-inspector-active-status-tag');
-                        const nextStatus = tag.getAttribute('data-pending-status-value') === 'verified' ? 'unverified' : 'verified';
-                        tag.setAttribute('data-pending-status-value', nextStatus);
-                        tag.textContent = nextStatus;
-                    })()">Toggle Verification Identity State</button>
+                    <button type="button" id="btn-toggle-save-verification-status" class="btn-gray" style="padding:6px 12px; font-size:0.8rem;">Toggle &amp; Save Verification Status</button>
                 </div>
             </div>
         `;
@@ -5118,10 +5184,12 @@ function launchDetailedUserProfileContextOverlaySummaryModal(userIdTokenKeyParam
 
     // --- USER'S PRODUCTS GRID VIEW LOOP LAYER ---
     let userProductsListHTML = "";
-    if (targetUserObjMatchRecord.accountType === 'business' || targetUserObjMatchRecord.type === 'business') {
+    if (targetUserObjMatchRecord.accountType === 'business' || targetUserObjMatchRecord.type === 'business' || targetUserObjMatchRecord.account_type === 'business') {
         let currencySymbol = (!APP_STATE.currentUser || APP_STATE.currentUser.country === 'Nigeria') ? '₦' : '$';
-        const sellerProducts = SYSTEM_DATABASE.products.filter(p => p.ownerUid === targetUserObjMatchRecord.uid || p.ownerUid === targetUserObjMatchRecord.id);
-        
+        const sellerProducts = SYSTEM_DATABASE.products.filter(
+            p => p.ownerUid === targetUserObjMatchRecord.uid || p.ownerUid === targetUserObjMatchRecord.id
+        );
+
         let productsGridItemsHTML = "";
         if (sellerProducts.length > 0) {
             sellerProducts.forEach(product => {
@@ -5152,27 +5220,27 @@ function launchDetailedUserProfileContextOverlaySummaryModal(userIdTokenKeyParam
     }
 
     let userProfilePhotoSrc = targetUserObjMatchRecord.avatar || "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23a0aec0'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
-    
+
     standardModalBodyElementNode.innerHTML = `
         <div class="modal-expanded-header-row" style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--fort-gray-border); padding-bottom:14px;">
             <h3>User Profile Info</h3>
             <button onclick="closeProductSpecificationOverlay('product-detail-modal')" style="background:none; border:none; font-size:1.5rem; cursor:pointer;">✕</button>
         </div>
-        
+
         <div class="modal-expanded-content-split-grid margin-top-md" style="display:grid; grid-template-columns: 100px 1fr; gap:20px; align-items:start;">
             <div class="profile-left-avatar-frame">
                 <img src="${userProfilePhotoSrc}" class="circle-container" style="width:100px; height:100px; object-fit:cover; border:2px solid var(--fort-blue-primary);" alt="User Profile Master Photo">
             </div>
-            
+
             <div class="profile-right-fields-column" style="display:flex; flex-direction:column;">
-                <h2 style="color:var(--fort-blue-dark); font-weight:800; margin:0;">${targetUserObjMatchRecord.identityName || ''}</h2>
-                <span style="font-size:0.82rem; color:var(--fort-gray-slate); margin-top:2px;">Account Class: <strong style="text-transform:uppercase;">${targetUserObjMatchRecord.accountType || targetUserObjMatchRecord.type || 'personal'}</strong></span>
+                <h2 style="color:var(--fort-blue-dark); font-weight:800; margin:0;">${targetUserObjMatchRecord.identityName || targetUserObjMatchRecord.identity_name || ''}</h2>
+                <span style="font-size:0.82rem; color:var(--fort-gray-slate); margin-top:2px;">Account Class: <strong style="text-transform:uppercase;">${targetUserObjMatchRecord.accountType || targetUserObjMatchRecord.account_type || targetUserObjMatchRecord.type || 'personal'}</strong></span>
                 <span style="font-size:0.82rem; color:var(--fort-gray-slate); margin-top:2px;">Operational Country/Region: <strong>${targetUserObjMatchRecord.country || 'Nigeria'}</strong></span>
-                
+
                 ${subAccountClassificationMetadataDetailsBlockHTML}
                 ${administrativeControlsInlineHTML}
                 ${userProductsListHTML}
-                
+
                 <div class="modal-expanded-actions-footer-row btn-group" style="margin-top:12px; padding-top:14px; border-top:1px solid #f0f0f0;">
                     <button class="btn-gray" onclick="closeActiveModalDirectly('product-detail-modal')">Close</button>
                     ${(APP_STATE.currentUser && APP_STATE.currentUser.uid !== targetUserObjMatchRecord.uid) ? `<button class="btn-blue" onclick="closeActiveModalDirectly('product-detail-modal'); initialDirectMessageCommunicationPipelineSetup('${targetUserObjMatchRecord.uid || targetUserObjMatchRecord.id}')">💬 Message Seller</button>` : ''}
@@ -5180,84 +5248,28 @@ function launchDetailedUserProfileContextOverlaySummaryModal(userIdTokenKeyParam
             </div>
         </div>
     `;
-    
-    document.getElementById("product-detail-modal").classList.add("active");
-}
 
-/**
- * Commits administrative code alterations, status values, and account classification switches.
- */
-function executeInlineAdminSave(userId) {
-    const accountInstance = SYSTEM_DATABASE.users.find(u => u.id === userId || u.uid === userId);
-    if (!accountInstance) return;
+    if (isAdmin) {
+        const toggleBtn = standardModalBodyElementNode.querySelector("#btn-toggle-save-verification-status");
+        const statusTag = standardModalBodyElementNode.querySelector("#lbl-inspector-active-status-tag");
 
-    // 1. Process status tracking strings
-    const cachedStatusElement = document.getElementById("lbl-inspector-active-status-tag");
-    const evaluatedStatusValue = cachedStatusElement && cachedStatusElement.getAttribute("data-pending-status-value") 
-        ? cachedStatusElement.getAttribute("data-pending-status-value") 
-        : (accountInstance.verificationStatus || accountInstance.status || 'unverified');
+        if (toggleBtn && statusTag) {
+            toggleBtn.addEventListener("click", async () => {
+                toggleBtn.disabled = true;
+                const currentVal = statusTag.getAttribute("data-pending-status-value") || currentGovernanceStatus;
+                const nextStatus = currentVal === "verified" ? "unverified" : "verified";
 
-    accountInstance.verificationStatus = evaluatedStatusValue;
-    accountInstance.status = evaluatedStatusValue;
-
-    // 2. Process manual identifier Text updates (Email / Phone)
-    const inputIdentifierField = document.getElementById("adm-user-identifier-text");
-    if (inputIdentifierField) {
-        const structuralIdentifierValue = inputIdentifierField.value.trim();
-        accountInstance.identifierText = structuralIdentifierValue; // Keeps match properties intact
-    }
-
-    // 3. Process manual password updates
-    const inputPasswordField = document.getElementById("adm-user-security-password");
-    if (inputPasswordField) {
-        const operationalPasswordValue = inputPasswordField.value.trim();
-        accountInstance.secretKey = operationalPasswordValue;
-        accountInstance.password = operationalPasswordValue; // Overwrite fallback keys matching design schema
-    }
-
-    // 4. Process manual code variables alterations
-    const inputCodeField = document.getElementById("UserAccountAuthenticationVerificationCode");
-    if(inputCodeField) {
-        const boundValue = inputCodeField.value.trim();
-        accountInstance.UserAccountAuthenticationVerificationCode = boundValue;
-        accountInstance.verificationCode = boundValue;
-    }
-
-    // 5. Process account type change toggles
-    const accountTypeSelectField = document.getElementById("adm-change-account-type");
-    if(accountTypeSelectField) {
-        const selectedType = accountTypeSelectField.value;
-        accountInstance.accountType = selectedType;
-        accountInstance.type = selectedType;
-        
-        if (selectedType === 'business') {
-            if (!accountInstance.businessName) {
-                accountInstance.businessName = accountInstance.identityName || accountInstance.username || "Corporate Entity";
-            }
-            if (!accountInstance.businessInfo) {
-                accountInstance.businessInfo = "Commercial business distribution account profile workspace.";
-            }
+                const saved = await saveAdminVerificationStatusToSupabase(targetUserObjMatchRecord, nextStatus);
+                if (saved) {
+                    statusTag.setAttribute("data-pending-status-value", nextStatus);
+                    statusTag.textContent = nextStatus;
+                }
+                toggleBtn.disabled = false;
+            });
         }
     }
 
-    // Sync modifications into web state storage containers
-    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
-        syncPlatformDatabaseStateToWebStorage();
-    } else if (typeof commitDatabasesStateToLocalStorage === "function") {
-        commitDatabasesStateToLocalStorage();
-    }
-    
-    if (typeof renderAdminUsersManagementList === "function") {
-        renderAdminUsersManagementList();
-    }
-
-    closeActiveModalDirectly("product-detail-modal");
-    
-    if (typeof showAlertModal === "function") {
-        showAlertModal("Overwrites Saved", "Target credentials variables, account type matrices, and identity parameters permanently written to the registry.");
-    } else {
-        showTopRightToast("Overwrites Saved successfully.", "success");
-    }
+    document.getElementById("product-detail-modal").classList.add("active");
 }
 
 /**
@@ -6846,116 +6858,3 @@ function handleInitialUrlRouting() {
 
 // Attach listener
 window.addEventListener('DOMContentLoaded', handleInitialUrlRouting);
-
-
-// JavaScript
-
-// Database of related sub-prompts mapped by category or keywords
-const subPromptPresets = {
-    'Marketing': [
-        "Generate email copy for this campaign",
-        "What are key performance metrics to track?",
-        "Create a 7-day social media schedule"
-    ],
-    'Development': [
-        "Add error handling to this solution",
-        "How do I write unit tests for this?",
-        "Explain the time complexity (Big O)"
-    ],
-    'UI/UX': [
-        "How do I make this responsive on mobile?",
-        "Suggest a color palette for this dashboard",
-        "Add a dark mode CSS override"
-    ],
-    'General': [
-        "Can you elaborate on that?",
-        "Give me a bulleted summary",
-        "Provide a concrete example"
-    ]
-};
-
-// Main function to trigger when opening or entering the Prompt Page
-function initPromptWorkspacePage() {
-    const pageEl = document.getElementById('page-prompt-workspace-aipage');
-    if (pageEl) {
-        pageEl.classList.remove('hidden-view-aipage');
-    }
-    // Ensure state opens clean on default search view
-    closePromptChatOverlay();
-}
-
-function submitMainPrompt() {
-    const input = document.getElementById('main-prompt-input-aipage');
-    const promptText = input.value.trim();
-    if (!promptText) return;
-    
-    launchPromptChatOverlay("Custom Search", promptText, 'General');
-    input.value = '';
-}
-
-function triggerPresetPrompt(category, text) {
-    launchPromptChatOverlay(category, text, category);
-}
-
-function launchPromptChatOverlay(title, initialPromptText, category) {
-    document.getElementById('active-prompt-title-aipage').innerText = title;
-    document.getElementById('active-prompt-category-aipage').innerText = category;
-    
-    const stream = document.getElementById('prompt-chat-stream-aipage');
-    stream.innerHTML = ''; // Clear prior chat history
-    
-    // Reveal overlay
-    document.getElementById('prompt-chat-overlay-aipage').classList.remove('hidden-node-aipage');
-    
-    // Inject initial prompt & generate response
-    appendMessage(initialPromptText, 'user-aipage');
-    renderSubPrompts(category);
-    
-    // Simulated system response
-    setTimeout(() => {
-        appendMessage(`Here is the solution regarding "${initialPromptText}". You can use the suggested sub-prompts below to refine this output.`, 'system-aipage');
-    }, 600);
-}
-
-function sendOverlayFollowUp(customText = null) {
-    const input = document.getElementById('overlay-chat-input-aipage');
-    const text = customText || input.value.trim();
-    if (!text) return;
-
-    appendMessage(text, 'user-aipage');
-    if (!customText) input.value = '';
-
-    // Simulated reply
-    setTimeout(() => {
-        appendMessage(`Processed follow-up request: "${text}".`, 'system-aipage');
-    }, 600);
-}
-
-function appendMessage(text, senderClass) {
-    const stream = document.getElementById('prompt-chat-stream-aipage');
-    const msgDiv = document.createElement('div');
-    msgDiv.className = `chat-msg-aipage ${senderClass}`;
-    msgDiv.innerText = text;
-    stream.appendChild(msgDiv);
-    stream.scrollTop = stream.scrollHeight;
-}
-
-function renderSubPrompts(category) {
-    const container = document.getElementById('sub-prompts-chip-container-aipage');
-    container.innerHTML = '';
-    
-    const prompts = subPromptPresets[category] || subPromptPresets['General'];
-    
-    prompts.forEach(promptText => {
-        const chip = document.createElement('button');
-        chip.className = 'chip-btn-aipage';
-        chip.innerText = promptText;
-        chip.onclick = () => sendOverlayFollowUp(promptText);
-        container.appendChild(chip);
-    });
-}
-
-function closePromptChatOverlay() {
-    document.getElementById('prompt-chat-overlay-aipage').classList.add('hidden-node-aipage');
-}
-
