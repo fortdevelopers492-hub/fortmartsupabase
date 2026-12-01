@@ -320,21 +320,59 @@
                             <div id="settings-node-chat-settings" class="settings-sub-panel hidden-node">
                                 <div class="settings-section-container rounded-rect">
                                     <h2>Messenger Infrastructure Configurations</h2>
-                                    <div class="form-checkbox-group-row">
-                                        <input type="checkbox" id="chk-cfg-notifications" onchange="updateChatConfigurationState()">
-                                        <label for="chk-cfg-notifications">Enable Local Browser Native Service Notifications</label>
+
+                                    <div class="autoreply-toggle-row">
+                                        <label for="chk-cfg-autoreply" class="autoreply-toggle-label">
+                                            Enable Instantaneous Incoming Auto-Reply Gateway
+                                        </label>
+                                        <label class="autoreply-switch" aria-label="Toggle Auto-Reply">
+                                            <input
+                                                type="checkbox"
+                                                id="chk-cfg-autoreply"
+                                                onchange="handleAutoReplySwitchToggle(this.checked)"
+                                            >
+                                            <span class="autoreply-switch-slider"></span>
+                                        </label>
                                     </div>
-                                    <div class="form-checkbox-group-row margin-top-sm">
-                                        <input type="checkbox" id="chk-cfg-autoreply" onchange="toggleAutoReplyTextInputNode(this.checked)">
-                                        <label for="chk-cfg-autoreply">Enable Instantaneous Incoming Auto-Reply Gateway</label>
-                                    </div>
-                                    <div id="autoreply-text-input-node" class="hidden-node margin-top-xs">
-                                        <label>Define Auto-Reply Content String Expression:</label>
-                                        <textarea id="txt-cfg-autoreply-message" class="rounded-rect form-text-area" placeholder="Thank you for contacting us. We will evaluate your query and message you shortly." oninput="updateChatConfigurationState()"></textarea>
-                                    </div>
-                                    <div class="form-checkbox-group-row margin-top-sm">
-                                        <input type="checkbox" id="chk-cfg-autodownload" onchange="updateChatConfigurationState()">
-                                        <label for="chk-cfg-autodownload">Enable Media File Downloader Automations to Local Storage Device</label>
+
+                                    <div id="autoreply-current-container" class="autoreply-current-box margin-top-md">
+                                        <div class="autoreply-current-header">
+                                            <span class="autoreply-current-title">Current Auto-Reply Message</span>
+                                            <button
+                                                type="button"
+                                                id="btn-edit-autoreply"
+                                                class="btn-sm-pencil autoreply-edit-btn"
+                                                onclick="openAutoReplyEditor()"
+                                            >
+                                                ✏️ Edit
+                                            </button>
+                                        </div>
+                                        <p id="txt-autoreply-current-display" class="autoreply-current-text"></p>
+
+                                        <div id="autoreply-text-input-node" class="autoreply-editor-box hidden-node margin-top-sm">
+                                            <label for="txt-cfg-autoreply-message">Edit Auto-Reply Message:</label>
+                                            <textarea
+                                                id="txt-cfg-autoreply-message"
+                                                class="rounded-rect form-text-area"
+                                                placeholder="Thank you for contacting us. We will evaluate your query and message you shortly."
+                                            ></textarea>
+                                            <div class="autoreply-editor-actions">
+                                                <button
+                                                    type="button"
+                                                    class="btn-gray autoreply-action-btn"
+                                                    onclick="cancelAutoReplyEdit()"
+                                                >
+                                                    Cancel
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn-blue autoreply-action-btn"
+                                                    onclick="saveAutoReplyMessageEdit()"
+                                                >
+                                                    Save Auto-Reply
+                                                </button>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
                             </div>

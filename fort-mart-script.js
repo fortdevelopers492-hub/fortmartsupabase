@@ -4289,82 +4289,109 @@ function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
         return;
     }
 
-    const totalOutboundLinesCount = operationalThreadRecordData.messageLog.filter(
-        m => m && String(m.senderUid) === currentUid
-    ).length;
-
-    const alreadySentAutoReply = operationalThreadRecordData.messageLog.some(
-        m => m && String(m.mid || "").startsWith("m_auto_") && String(m.senderUid) === targetUid
+    // Filter valid messages between the two users (excluding failed messages or deleted-for-all placeholders)
+    const validMessages = operationalThreadRecordData.messageLog.filter(
+        m => m && m.status !== "failed" && !m.isDeletedForAll
     );
 
-    if (totalOutboundLinesCount === 1 && !alreadySentAutoReply) {
-        const displayRecipient =
-            counterpartyAccountProfile.businessName ||
-            counterpartyAccountProfile.business_name ||
-            counterpartyAccountProfile.identityName ||
-            counterpartyAccountProfile.identity_name ||
-            "this account";
-
-        const personalizedText = message
-            .replace(/\{name\}/gi, counterpartyAccountProfile.identityName || counterpartyAccountProfile.identity_name || displayRecipient)
-            .replace(/\{business\}/gi, displayRecipient);
-
-        setTimeout(async () => {
-            const nowIso = new Date().toISOString();
-            const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
-                day: "2-digit",
-                month: "2-digit",
-                year: "2-digit",
-                hour: "2-digit",
-                minute: "2-digit"
-            });
-
-            const autoReplyMsg = {
-                mid: "m_auto_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-                senderUid: targetUid,
-                text: personalizedText,
-                createdAt: nowIso,
-                timestamp: formattedTimestamp
-            };
-
-            operationalThreadRecordData.messageLog.push(autoReplyMsg);
-
-            const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
-            if (db && operationalThreadRecordData.chatId) {
-                const { error } = await db
-                    .from("chat_messages")
-                    .insert([{
-                        mid: autoReplyMsg.mid,
-                        chat_id: operationalThreadRecordData.chatId,
-                        sender_uid: targetUid,
-                        text: autoReplyMsg.text,
-                        is_file: false,
-                        is_image: false,
-                        is_video: false,
-                        file_url: null,
-                        file_path: null,
-                        deleted_by: [],
-                        is_deleted_for_all: false,
-                        created_at: nowIso,
-                        display_timestamp: formattedTimestamp
-                    }]);
-
-                if (error) {
-                    console.warn("Could not persist auto-reply to Supabase chat_messages:", error.message);
-                }
-            }
-
-            if (typeof renderUserConversationsLogRoster === "function") {
-                renderUserConversationsLogRoster();
-            }
-            if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
-                refreshMessengerActiveStreamBubblesDisplayList();
-            }
-            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
-                syncPlatformDatabaseStateToWebStorage();
-            }
-        }, 1500);
+    if (validMessages.length === 0) {
+        return;
     }
+
+    const latestMessage = validMessages[validMessages.length - 1];
+    // Only trigger when the latest message was just sent by the current user
+    if (String(latestMessage.senderUid) !== currentUid) {
+        return;
+    }
+
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+    let shouldSendAutoReply = false;
+
+    if (validMessages.length === 1) {
+        // First message ever in this thread
+        shouldSendAutoReply = true;
+    } else {
+        const previousMessage = validMessages[validMessages.length - 2];
+        const latestTime = Date.parse(latestMessage.createdAt || "");
+        const previousTime = Date.parse(previousMessage.createdAt || "");
+
+        if (!Number.isNaN(latestTime) && !Number.isNaN(previousTime)) {
+            if (latestTime - previousTime > ONE_DAY_MS) {
+                shouldSendAutoReply = true;
+            }
+        }
+    }
+
+    if (!shouldSendAutoReply) {
+        return;
+    }
+
+    const displayRecipient =
+        counterpartyAccountProfile.businessName ||
+        counterpartyAccountProfile.business_name ||
+        counterpartyAccountProfile.identityName ||
+        counterpartyAccountProfile.identity_name ||
+        "this account";
+
+    const personalizedText = message
+        .replace(/\{name\}/gi, counterpartyAccountProfile.identityName || counterpartyAccountProfile.identity_name || displayRecipient)
+        .replace(/\{business\}/gi, displayRecipient);
+
+    setTimeout(async () => {
+        const nowIso = new Date().toISOString();
+        const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+            day: "2-digit",
+            month: "2-digit",
+            year: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit"
+        });
+
+        const autoReplyMsg = {
+            mid: "m_auto_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+            senderUid: targetUid,
+            text: personalizedText,
+            createdAt: nowIso,
+            timestamp: formattedTimestamp
+        };
+
+        operationalThreadRecordData.messageLog.push(autoReplyMsg);
+
+        const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+        if (db && operationalThreadRecordData.chatId) {
+            const { error } = await db
+                .from("chat_messages")
+                .insert([{
+                    mid: autoReplyMsg.mid,
+                    chat_id: operationalThreadRecordData.chatId,
+                    sender_uid: targetUid,
+                    text: autoReplyMsg.text,
+                    is_file: false,
+                    is_image: false,
+                    is_video: false,
+                    file_url: null,
+                    file_path: null,
+                    deleted_by: [],
+                    is_deleted_for_all: false,
+                    created_at: nowIso,
+                    display_timestamp: formattedTimestamp
+                }]);
+
+            if (error) {
+                console.warn("Could not persist auto-reply to Supabase chat_messages:", error.message);
+            }
+        }
+
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+    }, 1500);
 }
 
 // --- FEATURE: CLEAR CHAT UNILATERAL RETENTION LOGIC ---
@@ -6156,17 +6183,153 @@ function cancelActiveSlotSubscription(slotIndexPositionId) {
     });
 }
 
-function sendFortMartAdminSystemNotification(userId, messageContentText) {
-    if (!SYSTEM_DATABASE.adminMessages) {
-        SYSTEM_DATABASE.adminMessages = [];
+async function sendFortMartAdminSystemNotification(targetOrPayload, messageArg = "", extraOptions = {}) {
+  let targetUserId;
+  let title = "Fort Mart System Notice";
+  let message = "";
+  let level = "info";
+
+  if (targetOrPayload && typeof targetOrPayload === "object") {
+    ({
+      targetUserId,
+      title = "Fort Mart System Notice",
+      message = "",
+      level = "info"
+    } = targetOrPayload);
+  } else {
+    targetUserId = targetOrPayload;
+    message = messageArg;
+    title = extraOptions.title || title;
+    level = extraOptions.level || level;
+  }
+
+  targetUserId = String(targetUserId || "").trim();
+  message = String(message || "").trim();
+  if (!targetUserId || !message) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+    day: "2-digit",
+    month: "2-digit",
+    year: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+
+  const localNotifRecord = {
+    id: `notif_${Date.now()}`,
+    targetUserId,
+    title,
+    message,
+    level,
+    createdAt: nowIso
+  };
+
+  if (typeof SYSTEM_DATABASE === "object" && SYSTEM_DATABASE) {
+    SYSTEM_DATABASE.adminMessages = Array.isArray(SYSTEM_DATABASE.adminMessages)
+      ? SYSTEM_DATABASE.adminMessages
+      : [];
+    SYSTEM_DATABASE.adminMessages.unshift(localNotifRecord);
+  }
+
+  const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : (window.supabaseClient || null);
+  const adminUid = "admin";
+  const chatId = `chat_${adminUid}_${targetUserId}`;
+  const fullText = `${title}: ${message}`;
+
+  const msgObj = {
+    mid: `m_notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    senderUid: adminUid,
+    text: fullText,
+    createdAt: nowIso,
+    timestamp: formattedTimestamp
+  };
+
+  if (typeof SYSTEM_DATABASE === "object" && SYSTEM_DATABASE) {
+    SYSTEM_DATABASE.chats = Array.isArray(SYSTEM_DATABASE.chats) ? SYSTEM_DATABASE.chats : [];
+    let thread = SYSTEM_DATABASE.chats.find(
+      c =>
+        c.chatId === chatId ||
+        (Array.isArray(c.dynamicParticipants) &&
+          c.dynamicParticipants.map(String).includes(adminUid) &&
+          c.dynamicParticipants.map(String).includes(targetUserId))
+    );
+
+    if (!thread) {
+      thread = {
+        chatId,
+        dynamicParticipants: [adminUid, targetUserId],
+        messageLog: []
+      };
+      SYSTEM_DATABASE.chats.push(thread);
     }
-    SYSTEM_DATABASE.adminMessages.push({
-        recipientUid: userId,
-        sender: "Fort Mart Admin",
-        timestamp: Date.now(),
-        message: messageContentText
-    });
-    console.log(`[Notification Sent to User: ${userId}] From: Admin -> "${messageContentText}"`);
+    thread.messageLog.push(msgObj);
+  }
+
+  if (db) {
+    const { error: notifError } = await db
+      .from("admin_notifications")
+      .insert([{
+        target_user_id: targetUserId,
+        title,
+        message,
+        level,
+        created_at: nowIso
+      }]);
+
+    if (notifError) {
+      console.error("Error saving admin notification to Supabase:", notifError.message);
+    }
+
+    const { error: threadError } = await db
+      .from("chat_threads")
+      .upsert([{
+        chat_id: chatId,
+        participant_a: adminUid,
+        participant_b: targetUserId,
+        participants: [adminUid, targetUserId],
+        created_at: nowIso,
+        updated_at: nowIso
+      }], { onConflict: "chat_id" });
+
+    if (threadError) {
+      console.error("Failed to upsert notification chat_thread in Supabase:", threadError.message);
+    }
+
+    const { error: msgError } = await db
+      .from("chat_messages")
+      .insert([{
+        mid: msgObj.mid,
+        chat_id: chatId,
+        sender_uid: adminUid,
+        text: fullText,
+        is_file: false,
+        is_image: false,
+        is_video: false,
+        file_url: null,
+        file_path: null,
+        deleted_by: [],
+        is_deleted_for_all: false,
+        created_at: nowIso,
+        display_timestamp: formattedTimestamp
+      }]);
+
+    if (msgError) {
+      console.error("Failed to insert notification message into chat_messages:", msgError.message);
+    }
+  }
+
+  if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+    syncPlatformDatabaseStateToWebStorage();
+  }
+  if (APP_STATE?.activeViewPage === "messages") {
+    if (typeof renderUserConversationsLogRoster === "function") renderUserConversationsLogRoster();
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") refreshMessengerActiveStreamBubblesDisplayList();
+  }
+
+  return localNotifRecord;
 }
 
 function displayConfirmationModalOverlayAction(messageStringText, callbackFunctionReference) {
@@ -8190,35 +8353,114 @@ function getUserAutoReplyConfig(userRecord) {
     return { enabled, message };
 }
 
-function toggleAutoReplyTextInputNode(isEnabled) {
-    const inputNode = document.getElementById("autoreply-text-input-node");
-    if (inputNode) {
-        if (isEnabled) {
-            inputNode.classList.remove("hidden-node");
-        } else {
-            inputNode.classList.add("hidden-node");
-        }
-    }
-    updateChatConfigurationState();
+function renderCurrentAutoReplyDisplay(messageText) {
+    const displayEl = document.getElementById("txt-autoreply-current-display");
+    if (!displayEl) return;
+
+    const resolved =
+        typeof messageText === "string" && messageText.trim().length > 0
+            ? messageText.trim()
+            : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    displayEl.textContent = resolved;
 }
 
-async function updateChatConfigurationState() {
-    const notifCheckbox = document.getElementById("chk-cfg-notifications");
+function openAutoReplyEditor() {
+    const editorNode = document.getElementById("autoreply-text-input-node");
+    const textarea = document.getElementById("txt-cfg-autoreply-message");
+    const currentDisplay = document.getElementById("txt-autoreply-current-display");
+
+    if (textarea) {
+        const currentCfg = getUserAutoReplyConfig(APP_STATE?.currentUser);
+        const activeText = currentDisplay && currentDisplay.textContent.trim()
+            ? currentDisplay.textContent.trim()
+            : currentCfg.message;
+        textarea.value = activeText;
+        textarea.focus();
+    }
+
+    if (editorNode) {
+        editorNode.classList.remove("hidden-node");
+    }
+}
+
+function cancelAutoReplyEdit() {
+    const editorNode = document.getElementById("autoreply-text-input-node");
+    const textarea = document.getElementById("txt-cfg-autoreply-message");
+    const cfg = getUserAutoReplyConfig(APP_STATE?.currentUser);
+
+    if (textarea) {
+        textarea.value = cfg.message;
+    }
+    if (editorNode) {
+        editorNode.classList.add("hidden-node");
+    }
+}
+
+async function saveAutoReplyMessageEdit() {
+    const textarea = document.getElementById("txt-cfg-autoreply-message");
+    const editorNode = document.getElementById("autoreply-text-input-node");
+    const rawText = textarea ? textarea.value.trim() : "";
+    const finalMessage = rawText.length > 0 ? rawText : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    if (textarea) {
+        textarea.value = finalMessage;
+    }
+    renderCurrentAutoReplyDisplay(finalMessage);
+
+    if (editorNode) {
+        editorNode.classList.add("hidden-node");
+    }
+
+    await updateChatConfigurationState(finalMessage);
+
+    if (typeof showTopRightToast === "function") {
+        showTopRightToast("Auto-reply message updated.", "success");
+    }
+}
+
+function handleAutoReplySwitchToggle(isEnabled) {
+    updateChatConfigurationState(null, Boolean(isEnabled));
+}
+
+// Keep compatibility if any external call references toggleAutoReplyTextInputNode
+function toggleAutoReplyTextInputNode(isEnabled) {
+    handleAutoReplySwitchToggle(isEnabled);
+}
+
+async function updateChatConfigurationState(overrideMessage = null, overrideEnabled = null) {
     const autoReplyCheckbox = document.getElementById("chk-cfg-autoreply");
     const autoReplyTextarea = document.getElementById("txt-cfg-autoreply-message");
-    const autoDownloadCheckbox = document.getElementById("chk-cfg-autodownload");
+    const currentDisplay = document.getElementById("txt-autoreply-current-display");
 
-    const autoReplyEnabled = autoReplyCheckbox ? Boolean(autoReplyCheckbox.checked) : false;
-    const rawText = autoReplyTextarea ? autoReplyTextarea.value : "";
-    const autoReplyMessageText = rawText.trim().length > 0 ? rawText : DEFAULT_AUTO_REPLY_MESSAGE;
+    const autoReplyEnabled =
+        typeof overrideEnabled === "boolean"
+            ? overrideEnabled
+            : autoReplyCheckbox
+                ? Boolean(autoReplyCheckbox.checked)
+                : false;
+
+    const rawText =
+        typeof overrideMessage === "string"
+            ? overrideMessage
+            : autoReplyTextarea && autoReplyTextarea.value.trim().length > 0
+                ? autoReplyTextarea.value.trim()
+                : currentDisplay && currentDisplay.textContent.trim().length > 0
+                    ? currentDisplay.textContent.trim()
+                    : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    const autoReplyMessageText = rawText.trim().length > 0 ? rawText.trim() : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    if (autoReplyCheckbox) {
+        autoReplyCheckbox.checked = autoReplyEnabled;
+    }
+    renderCurrentAutoReplyDisplay(autoReplyMessageText);
 
     if (typeof APP_STATE !== "undefined") {
         APP_STATE.chatConfiguration = {
             ...(APP_STATE.chatConfiguration || {}),
-            notificationsEnabled: notifCheckbox ? Boolean(notifCheckbox.checked) : true,
             autoReplyEnabled,
-            autoReplyMessageText,
-            autoDownloadEnabled: autoDownloadCheckbox ? Boolean(autoDownloadCheckbox.checked) : false
+            autoReplyMessageText
         };
 
         if (APP_STATE.currentUser) {
@@ -8262,7 +8504,7 @@ async function updateChatConfigurationState() {
 function hydrateChatSettingsFormFromCurrentUser() {
     const autoReplyCheckbox = document.getElementById("chk-cfg-autoreply");
     const autoReplyTextarea = document.getElementById("txt-cfg-autoreply-message");
-    const inputNode = document.getElementById("autoreply-text-input-node");
+    const editorNode = document.getElementById("autoreply-text-input-node");
 
     const cfg = getUserAutoReplyConfig(APP_STATE?.currentUser);
 
@@ -8272,7 +8514,80 @@ function hydrateChatSettingsFormFromCurrentUser() {
     if (autoReplyTextarea) {
         autoReplyTextarea.value = cfg.message;
     }
-    if (inputNode) {
-        inputNode.classList.toggle("hidden-node", !cfg.enabled);
+    if (editorNode) {
+        editorNode.classList.add("hidden-node");
     }
+
+    renderCurrentAutoReplyDisplay(cfg.message);
+}
+
+async function persistSupabaseChatMessage({
+  senderId = "SYSTEM_ADMIN",
+  receiverId,
+  text,
+  messageType = "system",
+  threadId = null
+}) {
+  if (!receiverId || !text) {
+    throw new Error("persistSupabaseChatMessage requires receiverId and text.");
+  }
+
+  const client = window.supabaseClient || window.supabase;
+  if (!client) {
+    console.warn("Supabase client not initialized; keeping message in memory only.");
+    return null;
+  }
+
+  const resolvedThreadId = threadId || `thread_${[senderId, receiverId].sort().join("_")}`;
+  const nowIso = new Date().toISOString();
+
+  // 1. Upsert thread if your schema uses chat_threads
+  const { error: threadError } = await client
+    .from("chat_threads")
+    .upsert(
+      {
+        id: resolvedThreadId,
+        user_id: receiverId,
+        last_message: text,
+        updated_at: nowIso
+      },
+      { onConflict: "id" }
+    );
+
+  if (threadError) {
+    console.error("Failed to upsert chat_threads in Supabase:", threadError);
+  }
+
+  // 2. Insert message into chat_messages
+  const payload = {
+    thread_id: resolvedThreadId,
+    sender_id: senderId,
+    receiver_id: receiverId,
+    text: text,
+    type: messageType,
+    created_at: nowIso
+  };
+
+  const { data, error } = await client
+    .from("chat_messages")
+    .insert([payload])
+    .select()
+    .single();
+
+  if (error) {
+    console.error("Failed to insert message into Supabase chat_messages:", error);
+    throw error;
+  }
+
+  // 3. Keep local in-memory state synced for instant UI updates
+  if (typeof SYSTEM_DATABASE === "object" && SYSTEM_DATABASE) {
+    SYSTEM_DATABASE.chats = Array.isArray(SYSTEM_DATABASE.chats) ? SYSTEM_DATABASE.chats : [];
+    SYSTEM_DATABASE.chats.push(data || payload);
+  }
+
+  if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+    syncPlatformDatabaseStateToWebStorage();
+  }
+
+  return data || payload;
 }
