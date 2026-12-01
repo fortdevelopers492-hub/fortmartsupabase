@@ -173,7 +173,7 @@
                                     <input type="file" id="chat-message-file-attachment-input" class="hidden" onchange="handleMessageAttachedFileSelectionEvent(this)">
                                     
                                     <input type="text" id="chat-text-input-field" class="rounded-rect" placeholder="Type a message...">
-                                    <button onclick="sendChatMessageDirect()" class="btn-blue">Send</button>
+                                    <button onclick="sendChatMessageDirect()" class="btn-blue"><i class="fa-solid fa-paper-plane"></i></button>
                                 </div>
                                 <div id="chat-input-row-bar-blocked-notice" class="hidden-node text-center" style="background-color: #f7fafc; padding: 14px; border-top: 1px solid #e2e8f0; font-size: 0.85rem; font-style: italic; color: #a0aec0; font-weight: 600;">
                                     ⚠️ Incoming broadcast automated terminal node: System administration configurations prohibit text logs input responses.
@@ -254,6 +254,7 @@
                         <div class="settings-tabs-topbar">
                             <button class="settings-tab-btn active" onclick="switchSettingsSection('account-info')">Profile Information</button>
                             <button class="settings-tab-btn" onclick="switchSettingsSection('my-products')">Manage Posted Products</button>
+                            <button class="settings-tab-btn" onclick="switchSettingsSection('chat-settings')">Chat Settings</button>
                             <button class="settings-tab-btn" onclick="switchSettingsSection('more-from-fort')">More from Fort Developers</button>
                         </div>
 

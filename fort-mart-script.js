@@ -263,11 +263,16 @@ async function loadPlatformDatabaseStateFromWebStorage() {
         return;
     }
 
+    const fallbackAutoReplyMessage =
+        typeof DEFAULT_AUTO_REPLY_MESSAGE === "string" && DEFAULT_AUTO_REPLY_MESSAGE.trim().length > 0
+            ? DEFAULT_AUTO_REPLY_MESSAGE.trim()
+            : "Thank you for contacting us. We will evaluate your query and message you shortly.";
+
     try {
         // Fetch users table from Supabase using the local 'db' client
         const { data: usersData, error: usersError } = await db
-            .from('users')
-            .select('*');
+            .from("users")
+            .select("*");
 
         if (usersError) {
             console.error("Error loading users from Supabase:", usersError.message);
@@ -284,7 +289,9 @@ async function loadPlatformDatabaseStateFromWebStorage() {
                 identifierText: record.identifier_text,
                 secretKey: record.secret_key,
                 businessName: record.business_name,
-                businessInfo: record.business_info
+                businessInfo: record.business_info,
+                autoReplyEnabled: Boolean(record.auto_reply_enabled ?? record.autoReplyEnabled ?? false),
+                autoReplyMessageText: record.auto_reply_message_text || record.autoReplyMessageText || fallbackAutoReplyMessage
             }));
         }
 
@@ -378,6 +385,143 @@ async function hydrateProductsCacheFromSupabase() {
     }
 }
 
+
+let _chatRealtimeChannel = null;
+
+async function uploadChatAttachmentToSupabaseStorage(fileOrDataUrl, filename = 'attachment') {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db || !fileOrDataUrl) return "";
+
+    let fileBody = fileOrDataUrl;
+    let contentType = "application/octet-stream";
+
+    if (typeof fileOrDataUrl === "string" && fileOrDataUrl.startsWith("data:")) {
+        const parts = fileOrDataUrl.split(";");
+        contentType = parts[0].replace("data:", "") || contentType;
+        const base64Part = parts.find(p => p.startsWith("base64,"));
+        const base64Data = base64Part ? base64Part.replace("base64,", "") : "";
+        const byteCharacters = atob(base64Data);
+        const byteArray = new Uint8Array(byteCharacters.length);
+        for (let i = 0; i < byteCharacters.length; i++) {
+            byteArray[i] = byteCharacters.charCodeAt(i);
+        }
+        fileBody = new Blob([byteArray], { type: contentType });
+    } else if (fileOrDataUrl instanceof File) {
+        contentType = fileOrDataUrl.type || contentType;
+    }
+
+    const safeName = String(filename).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const filePath = `chat_files/${Date.now()}_${safeName}`;
+
+    const { error: uploadError } = await db.storage
+        .from("chat-attachments")
+        .upload(filePath, fileBody, { contentType, upsert: false });
+
+    if (uploadError) {
+        console.error("Chat attachment upload failed:", uploadError.message);
+        return "";
+    }
+
+    const { data: publicUrlData } = db.storage
+        .from("chat-attachments")
+        .getPublicUrl(filePath);
+
+    return publicUrlData ? publicUrlData.publicUrl : "";
+}
+
+async function hydrateChatsFromSupabase() {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    const currentUid = APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id;
+    if (!db || !currentUid) return;
+
+    try {
+        const { data: threads, error: threadErr } = await db
+            .from("chat_threads")
+            .select("*")
+            .contains("participants", [currentUid]);
+
+        if (threadErr) {
+            console.error("Error loading chat_threads:", threadErr.message);
+            return;
+        }
+
+        const threadList = threads || [];
+        const threadIds = threadList.map(t => t.chat_id || t.id).filter(Boolean);
+
+        let messages = [];
+        if (threadIds.length > 0) {
+            const { data: msgRows, error: msgErr } = await db
+                .from("chat_messages")
+                .select("*")
+                .in("chat_id", threadIds)
+                .order("created_at", { ascending: true })
+                .order("mid", { ascending: true });
+
+            if (msgErr) {
+                console.error("Error loading chat_messages:", msgErr.message);
+                return;
+            }
+            messages = msgRows || [];
+        }
+
+        SYSTEM_DATABASE.chats = threadList.map(t => {
+            const cid = t.chat_id || t.id;
+            const participants = Array.isArray(t.participants) ? t.participants.map(String) : [];
+            const threadMsgs = messages
+                .filter(m => String(m.chat_id) === String(cid))
+                .map(m => ({
+                    mid: String(m.mid ?? m.id),
+                    senderUid: String(m.sender_uid ?? m.senderId ?? ""),
+                    text: m.text ?? m.body ?? "",
+                    createdAt: m.created_at,
+                    timestamp: m.display_timestamp || "",
+                    isFile: Boolean(m.is_file),
+                    isImage: Boolean(m.is_image),
+                    isVideo: Boolean(m.is_video),
+                    fileUrl: m.file_url || "",
+                    filePath: m.file_path || "",
+                    deletedBy: Array.isArray(m.deleted_by) ? m.deleted_by.map(String) : [],
+                    isDeletedForAll: Boolean(m.is_deleted_for_all)
+                }));
+
+            return {
+                chatId: cid,
+                dynamicParticipants: participants,
+                messageLog: threadMsgs
+            };
+        });
+
+        if (APP_STATE.activeViewPage === "messages") {
+            renderUserConversationsLogRoster();
+            if (APP_STATE.activeChatTargetUserHash) {
+                refreshMessengerActiveStreamBubblesDisplayList();
+            }
+        }
+    } catch (err) {
+        console.error("Unexpected error hydrating chats:", err);
+    }
+}
+ 
+function subscribeToRealtimeChats() {
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db || typeof db.channel !== "function") return;
+
+    if (_chatRealtimeChannel) {
+        db.removeChannel(_chatRealtimeChannel);
+        _chatRealtimeChannel = null;
+    }
+
+    _chatRealtimeChannel = db
+        .channel("fort-mart-live-chats")
+        .on("postgres_changes", { event: "*", schema: "public", table: "chat_messages" }, async () => {
+            await hydrateChatsFromSupabase();
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: "chat_threads" }, async () => {
+            await hydrateChatsFromSupabase();
+        })
+        .subscribe();
+}
+
 /**
  * Structural Architecture, Layout & View Rendering Module Engines
  */
@@ -440,9 +584,12 @@ function navigateToPage(targetPageId) {
     const searchBarPlaceholder = document.getElementById("global-search-bar");
     if(targetPageId === 'home') {
         searchBarPlaceholder.placeholder = "Search Products……";
-    } else if(targetPageId === 'messages') {
+    } else if (targetPageId === 'messages') {
         searchBarPlaceholder.placeholder = "Search Chats……";
         renderUserConversationsLogRoster();
+        if (typeof hydrateChatsFromSupabase === "function") {
+            hydrateChatsFromSupabase();
+        }
     } else if(targetPageId === 'my-account') {
         searchBarPlaceholder.placeholder = "Search Settings……";
         initializeProfileDetailsAccountManagementFieldsValues();
@@ -651,11 +798,16 @@ async function executeAccountSignInAuthenticationRequest() {
         return;
     }
 
+    const fallbackAutoReplyMessage =
+        typeof DEFAULT_AUTO_REPLY_MESSAGE === "string" && DEFAULT_AUTO_REPLY_MESSAGE.trim().length > 0
+            ? DEFAULT_AUTO_REPLY_MESSAGE.trim()
+            : "Thank you for contacting us. We will evaluate your query and message you shortly.";
+
     const countryRawValue = document.getElementById("auth-signin-country").value.split("|");
     const dialingCode = countryRawValue[1];
     const identifierInput = document.getElementById("auth-signin-identifier").value.trim();
     const passwordInput = document.getElementById("auth-signin-password").value;
-    
+
     const errIdNode = document.getElementById("err-signin-identifier");
     const errPassNode = document.getElementById("err-signin-password");
     errIdNode.classList.add("hidden-node");
@@ -663,10 +815,10 @@ async function executeAccountSignInAuthenticationRequest() {
 
     // Query user record directly from Supabase 'users' table using the local 'db' client
     const { data: dbUsers, error: queryError } = await db
-        .from('users')
-        .select('*')
-        .eq('dialing_code', dialingCode)
-        .ilike('identifier_text', identifierInput);
+        .from("users")
+        .select("*")
+        .eq("dialing_code", dialingCode)
+        .ilike("identifier_text", identifierInput);
 
     if (queryError || !dbUsers || dbUsers.length === 0) {
         errIdNode.innerText = "No registered matching account found for specified credentials.";
@@ -683,6 +835,14 @@ async function executeAccountSignInAuthenticationRequest() {
         return;
     }
 
+    const autoReplyEnabled = Boolean(
+        accountRecordMatch.auto_reply_enabled ?? accountRecordMatch.autoReplyEnabled ?? false
+    );
+    const autoReplyMessageText =
+        accountRecordMatch.auto_reply_message_text ||
+        accountRecordMatch.autoReplyMessageText ||
+        fallbackAutoReplyMessage;
+
     const clientUserObj = {
         ...accountRecordMatch,
         identityName: accountRecordMatch.identity_name,
@@ -691,11 +851,13 @@ async function executeAccountSignInAuthenticationRequest() {
         identifierText: accountRecordMatch.identifier_text,
         secretKey: accountRecordMatch.secret_key,
         businessName: accountRecordMatch.business_name,
-        businessInfo: accountRecordMatch.business_info
+        businessInfo: accountRecordMatch.business_info,
+        autoReplyEnabled,
+        autoReplyMessageText
     };
 
     const rememberMeChecked = document.getElementById("chk-signin-rememberme").checked;
-    
+
     if (rememberMeChecked) {
         setSecureAuthCookie("fort_mart_logged_uid", clientUserObj.uid, 7);
         localStorage.setItem("fort_mart_cookie_fallback_uid", clientUserObj.uid);
@@ -703,7 +865,7 @@ async function executeAccountSignInAuthenticationRequest() {
         setSecureAuthCookie("fort_mart_logged_uid", clientUserObj.uid, null);
         localStorage.removeItem("fort_mart_cookie_fallback_uid");
     }
-    
+
     finalizeSuccessfulAuthenticationSequence(clientUserObj);
 }
 
@@ -711,19 +873,41 @@ async function executeAccountSignInAuthenticationRequest() {
  * Shared helper utility containing the common success operations UI updates
  */
 function finalizeSuccessfulAuthenticationSequence(accountRecordMatch) {
-    if (typeof APP_STATE === 'undefined') {
+    if (typeof APP_STATE === "undefined") {
         window.APP_STATE = {};
     }
 
+    const fallbackAutoReplyMessage =
+        typeof DEFAULT_AUTO_REPLY_MESSAGE === "string" && DEFAULT_AUTO_REPLY_MESSAGE.trim().length > 0
+            ? DEFAULT_AUTO_REPLY_MESSAGE.trim()
+            : "Thank you for contacting us. We will evaluate your query and message you shortly.";
+
+    const normalizedUser = {
+        ...accountRecordMatch,
+        autoReplyEnabled: Boolean(
+            accountRecordMatch.autoReplyEnabled ?? accountRecordMatch.auto_reply_enabled ?? false
+        ),
+        autoReplyMessageText:
+            accountRecordMatch.autoReplyMessageText ||
+            accountRecordMatch.auto_reply_message_text ||
+            fallbackAutoReplyMessage
+    };
+
     // Success State Login Sequence Activation
-    APP_STATE.currentUser = accountRecordMatch;
-    closeActiveModalDirectly('auth-modal');
-    
+    APP_STATE.currentUser = normalizedUser;
+    APP_STATE.chatConfiguration = {
+        ...(APP_STATE.chatConfiguration || {}),
+        autoReplyEnabled: normalizedUser.autoReplyEnabled,
+        autoReplyMessageText: normalizedUser.autoReplyMessageText
+    };
+
+    closeActiveModalDirectly("auth-modal");
+
     // Refresh structural visual nodes dependencies based on admin flag states
     const adminNavItem = document.getElementById("admin-nav-item");
     const adminSuiteBtn = document.getElementById("admin-add-suite-site-btn");
-    
-    if (accountRecordMatch.uid === 'admin') {
+
+    if (normalizedUser.uid === "admin") {
         if (adminNavItem) adminNavItem.classList.remove("hidden-admin-node");
         if (adminSuiteBtn) adminSuiteBtn.classList.remove("hidden-node");
         renderAdminDashboardMetricsCounters();
@@ -731,23 +915,34 @@ function finalizeSuccessfulAuthenticationSequence(accountRecordMatch) {
         if (adminNavItem) adminNavItem.classList.add("hidden-admin-node");
         if (adminSuiteBtn) adminSuiteBtn.classList.add("hidden-node");
     }
-    
+
     // Render profile interface modifications context arrays
     const navUserAvatar = document.getElementById("nav-user-avatar");
     if (navUserAvatar) {
-        navUserAvatar.src = accountRecordMatch.avatar ||
+        navUserAvatar.src = normalizedUser.avatar ||
         "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ffffff'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
     }
 
     syncDrawerGuestTerminalNodeToActiveUser();
     changelogoutosignupviceVersa();
-    
+
+    if (typeof hydrateChatSettingsFormFromCurrentUser === "function") {
+        hydrateChatSettingsFormFromCurrentUser();
+    }
+
     // Launch Success Overlay Greeting Box
     const welcomeModal = document.getElementById("welcome-modal");
     if (welcomeModal) welcomeModal.classList.add("active");
-    
-    if (typeof renderMarketplaceProductsDisplayLoop === 'function') {
+
+    if (typeof renderMarketplaceProductsDisplayLoop === "function") {
         renderMarketplaceProductsDisplayLoop();
+    }
+
+    if (typeof hydrateChatsFromSupabase === "function") {
+        hydrateChatsFromSupabase();
+    }
+    if (typeof subscribeToRealtimeChats === "function") {
+        subscribeToRealtimeChats();
     }
 }
 
@@ -2643,20 +2838,37 @@ window.closeActiveModalDirectly = function(modalIdString) {
 /**
  * Messenger Communications Infrastructure Core System Engine Processing Architecture Module
  */
+function escapeRosterHtml(value) {
+    return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
 function renderUserConversationsLogRoster() {
     const logContainerTargetNode = document.getElementById("chat-threads-target-list");
-    if(!logContainerTargetNode) return;
-    
+    if (!logContainerTargetNode) return;
+
     logContainerTargetNode.innerHTML = "";
-    
-    if(!APP_STATE.currentUser) return;
-    
+
+    if (!APP_STATE.currentUser) return;
+
+    if (!Array.isArray(SYSTEM_DATABASE.chats) || SYSTEM_DATABASE.chats.length === 0) {
+        if (!renderUserConversationsLogRoster._hydratedOnce && typeof hydrateChatsFromSupabase === "function") {
+            renderUserConversationsLogRoster._hydratedOnce = true;
+            hydrateChatsFromSupabase();
+        }
+    }
+
+    const currentUid = String(APP_STATE.currentUser.uid || APP_STATE.currentUser.id);
+    const isAdmin = currentUid === "admin";
+
     // --- FEATURE: SPECIAL ADMIN BROADCAST CHANNEL CONTROLS ---
-    if (APP_STATE.currentUser.uid === 'admin') {
-        // Render All Personal Accounts Node Channel
+    if (isAdmin) {
         const personalBroadcastNode = document.createElement("div");
-        personalBroadcastNode.className = `chat-thread-roster-row broadcast-system-node ${APP_STATE.activeChatTargetUserHash === 'broadcast_personal' ? 'active' : ''}`;
-        personalBroadcastNode.onclick = () => activateMessengerConversationWorkspaceSessionBlock('broadcast_personal');
+        personalBroadcastNode.className = `chat-thread-roster-row broadcast-system-node ${APP_STATE.activeChatTargetUserHash === "broadcast_personal" ? "active" : ""}`;
+        personalBroadcastNode.onclick = () => activateMessengerConversationWorkspaceSessionBlock("broadcast_personal");
         personalBroadcastNode.innerHTML = `
             <div class="circle-container" style="width:38px; height:38px; background-color:#3182ce; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:bold; font-size:1.1rem;">📢</div>
             <div style="flex:1; overflow:hidden;">
@@ -2666,10 +2878,9 @@ function renderUserConversationsLogRoster() {
         `;
         logContainerTargetNode.appendChild(personalBroadcastNode);
 
-        // Render All Business Accounts Node Channel
         const businessBroadcastNode = document.createElement("div");
-        businessBroadcastNode.className = `chat-thread-roster-row broadcast-system-node ${APP_STATE.activeChatTargetUserHash === 'broadcast_business' ? 'active' : ''}`;
-        businessBroadcastNode.onclick = () => activateMessengerConversationWorkspaceSessionBlock('broadcast_business');
+        businessBroadcastNode.className = `chat-thread-roster-row broadcast-system-node ${APP_STATE.activeChatTargetUserHash === "broadcast_business" ? "active" : ""}`;
+        businessBroadcastNode.onclick = () => activateMessengerConversationWorkspaceSessionBlock("broadcast_business");
         businessBroadcastNode.innerHTML = `
             <div class="circle-container" style="width:38px; height:38px; background-color:#319795; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:bold; font-size:1.1rem;">📢</div>
             <div style="flex:1; overflow:hidden;">
@@ -2679,134 +2890,255 @@ function renderUserConversationsLogRoster() {
         `;
         logContainerTargetNode.appendChild(businessBroadcastNode);
     }
-    
-    // Track matching historical stream records blocks inside systems execution memory databases maps sets
-    const computedMatchingDialoguesArray = SYSTEM_DATABASE.chats.filter(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid));
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE.chats) ? SYSTEM_DATABASE.chats : [];
+    const usersList = Array.isArray(SYSTEM_DATABASE.users) ? SYSTEM_DATABASE.users : [];
+
+    const computedMatchingDialoguesArray = chatsList.filter(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid)
+    );
+
     // --- FEATURE: RECENCY SORTING METHOD ---
-    computedMatchingDialoguesArray.sort((a, b) => {
-        const getLatestMessageTimeToken = (threadInstance) => {
-            if (!threadInstance.messageLog || threadInstance.messageLog.length === 0) return 0;
-            const lastMsg = threadInstance.messageLog[threadInstance.messageLog.length - 1];
-            const numericExtractionMatch = lastMsg.mid.match(/\d+/);
-            return numericExtractionMatch ? parseInt(numericExtractionMatch[0], 10) : 0;
-        };
-        return getLatestMessageTimeToken(b) - getLatestMessageTimeToken(a);
-    });
-    if(computedMatchingDialoguesArray.length === 0 && APP_STATE.currentUser.uid !== 'admin') {
+    const getThreadSortScore = (threadInstance) => {
+        const msgs = Array.isArray(threadInstance.messageLog) ? threadInstance.messageLog : [];
+        if (msgs.length === 0) return 0;
+        const lastMsg = msgs[msgs.length - 1];
+        if (lastMsg.createdAt) {
+            const parsedDate = Date.parse(lastMsg.createdAt);
+            if (!Number.isNaN(parsedDate)) return parsedDate;
+        }
+        const numericExtractionMatch = String(lastMsg.mid || "").match(/\d+/);
+        return numericExtractionMatch ? parseInt(numericExtractionMatch[0], 10) : 0;
+    };
+
+    computedMatchingDialoguesArray.sort((a, b) => getThreadSortScore(b) - getThreadSortScore(a));
+
+    if (computedMatchingDialoguesArray.length === 0 && !isAdmin) {
         logContainerTargetNode.innerHTML = `<div class="text-center" style="padding:20px; color:var(--fort-gray-slate); font-size:0.85rem;"><p>No active history logs tracking conversation threads instances detected within specified regional parameters profile databases.</p></div>`;
         return;
     }
-    
+
+    const defaultAvatarSrc = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
+
+    let missingUserFetched = false;
+
     computedMatchingDialoguesArray.forEach(thread => {
-        const opposingParticipantUid = thread.dynamicParticipants.find(id => id !== APP_STATE.currentUser.uid);
-        const opposingAccountRecord = SYSTEM_DATABASE.users.find(u => u.uid === opposingParticipantUid);
-        
-        if(!opposingAccountRecord) return;
-        
-        // Compute dynamic bracket strings layout suffixes explicitly matching business rule formulas
-        let structuralLabelDisplayExpressionString = "";
-    
-        if(opposingAccountRecord.accountType === 'personal') {
-            structuralLabelDisplayExpressionString = `${opposingAccountRecord.identityName} (Personal)`;
-        } else {
-            structuralLabelDisplayExpressionString = `${opposingAccountRecord.businessName} (Business) – ${opposingAccountRecord.identityName}`;
+        const opposingParticipantUid = thread.dynamicParticipants.map(String).find(id => id !== currentUid);
+        if (!opposingParticipantUid) return;
+
+        const opposingAccountRecord = usersList.find(
+            u => u && (String(u.uid) === opposingParticipantUid || String(u.id) === opposingParticipantUid)
+        );
+
+        // If a participant isn't in SYSTEM_DATABASE.users yet, trigger a background refresh once
+        if (!opposingAccountRecord && !missingUserFetched && typeof loadPlatformDatabaseStateFromWebStorage === "function") {
+            missingUserFetched = true;
+            loadPlatformDatabaseStateFromWebStorage().then(() => {
+                if (APP_STATE.activeViewPage === "messages") {
+                    renderUserConversationsLogRoster();
+                }
+            });
         }
-        
-        // Support and intercept operational filtering requests queries maps parameters directly via global navbar controllers
-        if(APP_STATE.searchQuery !== '') {
-            if(!structuralLabelDisplayExpressionString.toLowerCase().includes(APP_STATE.searchQuery)) return;
+
+        const resolvedUid = opposingAccountRecord
+            ? (opposingAccountRecord.uid || opposingAccountRecord.id)
+            : opposingParticipantUid;
+        const accountType = opposingAccountRecord
+            ? (opposingAccountRecord.accountType || opposingAccountRecord.account_type || "personal")
+            : "personal";
+        const identityName = opposingAccountRecord
+            ? (opposingAccountRecord.identityName || opposingAccountRecord.identity_name || "User")
+            : `User (${opposingParticipantUid})`;
+        const businessName = opposingAccountRecord
+            ? (opposingAccountRecord.businessName || opposingAccountRecord.business_name || identityName)
+            : identityName;
+
+        const structuralLabelDisplayExpressionString = accountType === "personal"
+            ? `${identityName} (Personal)`
+            : `${businessName} (Business) – ${identityName}`;
+
+        const normalizedQuery = String(APP_STATE.searchQuery || "").trim().toLowerCase();
+        if (normalizedQuery !== "") {
+            if (!structuralLabelDisplayExpressionString.toLowerCase().includes(normalizedQuery)) return;
         }
-        
-        // Find last message not cleared or deleted by the user for list preview mapping
-        const validUserLog = thread.messageLog.filter(msg => !msg.deletedBy || !msg.deletedBy.includes(APP_STATE.currentUser.uid));
+
+        const messageLog = Array.isArray(thread.messageLog) ? thread.messageLog : [];
+        const validUserLog = messageLog.filter(
+            msg => !Array.isArray(msg.deletedBy) || !msg.deletedBy.map(String).includes(currentUid)
+        );
         const lastMessageLogEntry = validUserLog[validUserLog.length - 1];
+
         let previewTextLineString = "Click thread node to initiate workspace session.";
         if (lastMessageLogEntry) {
+            const safeMsgText = String(lastMessageLogEntry.text || "");
             if (lastMessageLogEntry.isDeletedForAll) {
                 previewTextLineString = "This message was deleted";
             } else if (lastMessageLogEntry.isFile) {
-                if (lastMessageLogEntry.isImage) previewTextLineString = `📷 [Image] ${lastMessageLogEntry.text}`;
-                else if (lastMessageLogEntry.isVideo) previewTextLineString = `🎥 [Video] ${lastMessageLogEntry.text}`;
-                else previewTextLineString = `📁 [File] ${lastMessageLogEntry.text}`;
+                if (lastMessageLogEntry.isImage) previewTextLineString = `📷 [Image] ${safeMsgText}`;
+                else if (lastMessageLogEntry.isVideo) previewTextLineString = `🎥 [Video] ${safeMsgText}`;
+                else previewTextLineString = `📁 [File] ${safeMsgText}`;
             } else {
-                previewTextLineString = lastMessageLogEntry.text.substring(0, 35);
+                previewTextLineString = safeMsgText.substring(0, 35);
             }
         }
-        
+
         const rowWrapperNodeElement = document.createElement("div");
-        rowWrapperNodeElement.className = `chat-thread-roster-row ${APP_STATE.activeChatTargetUserHash === opposingParticipantUid ? 'active' : ''}`;
-        rowWrapperNodeElement.onclick = () => activateMessengerConversationWorkspaceSessionBlock(opposingParticipantUid);
+        rowWrapperNodeElement.className = `chat-thread-roster-row ${APP_STATE.activeChatTargetUserHash === resolvedUid ? "active" : ""}`;
+        rowWrapperNodeElement.onclick = () => activateMessengerConversationWorkspaceSessionBlock(resolvedUid);
         rowWrapperNodeElement.innerHTML = `
-            <img src="${opposingAccountRecord.avatar || 'data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 24 24\' fill=\'%23718096\'><path d=\'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z\'/></svg>'}" class="mini-profile-avatar circle-container" style="width:38px; height:38px;" alt="Avatar">
+            <img src="${escapeRosterHtml((opposingAccountRecord && opposingAccountRecord.avatar) || defaultAvatarSrc)}" class="mini-profile-avatar circle-container" style="width:38px; height:38px;" alt="Avatar">
             <div style="flex:1; overflow:hidden;">
-                <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:700;">${structuralLabelDisplayExpressionString}</h5>
-                <p style="font-size:0.78rem; color:var(--fort-gray-slate); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${previewTextLineString}</p>
+                <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:700;">${escapeRosterHtml(structuralLabelDisplayExpressionString)}</h5>
+                <p style="font-size:0.78rem; color:var(--fort-gray-slate); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(previewTextLineString)}</p>
             </div>
         `;
         logContainerTargetNode.appendChild(rowWrapperNodeElement);
     });
 }
 
-function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerUidTokenKey) {
-    if(!APP_STATE.currentUser) {
-        triggerAuthenticationModalSequence();
+async function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerUidTokenKey) {
+    if (!APP_STATE?.currentUser) {
+        if (typeof triggerAuthenticationModalSequence === "function") {
+            triggerAuthenticationModalSequence();
+        }
         return;
     }
-    if(APP_STATE.currentUser.uid === targetVendorOwnerUidTokenKey) {
-        showTopRightToast("You are the seller, and according to Fort Mart application protocols there is no message yourself feature.", "info");
+
+    const currentUid = String(APP_STATE.currentUser.uid || APP_STATE.currentUser.id || "");
+    const targetUid = String(targetVendorOwnerUidTokenKey || "");
+
+    if (!currentUid || !targetUid) return;
+
+    if (currentUid === targetUid) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast(
+                "You are the seller, and according to Fort Mart application protocols there is no message yourself feature.",
+                "info"
+            );
+        }
         return;
     }
-    
-    const structuralTargetComboKeyArray = [APP_STATE.currentUser.uid, targetVendorOwnerUidTokenKey];
-    let ongoingThreadMatchRecord = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(targetVendorOwnerUidTokenKey));
-    
-    if(!ongoingThreadMatchRecord) {
+
+    if (!Array.isArray(SYSTEM_DATABASE.chats)) {
+        SYSTEM_DATABASE.chats = [];
+    }
+
+    let ongoingThreadMatchRecord = SYSTEM_DATABASE.chats.find(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+
+    if (!ongoingThreadMatchRecord) {
+        const newChatId = `chat_${currentUid}_${targetUid}_${Date.now()}`;
+        const participants = [currentUid, targetUid];
+
         ongoingThreadMatchRecord = {
-            chatId: `chat_${APP_STATE.currentUser.uid}_${targetVendorOwnerUidTokenKey}`,
-            dynamicParticipants: structuralTargetComboKeyArray,
+            chatId: newChatId,
+            dynamicParticipants: participants,
             messageLog: []
         };
         SYSTEM_DATABASE.chats.push(ongoingThreadMatchRecord);
-        syncPlatformDatabaseStateToWebStorage();
+
+        const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+        if (db) {
+            const { data: createdThread, error } = await db
+                .from("chat_threads")
+                .insert([
+                    {
+                        chat_id: newChatId,
+                        participant_a: currentUid,
+                        participant_b: targetUid,
+                        participants: participants
+                    }
+                ])
+                .select()
+                .maybeSingle();
+
+            if (error) {
+                console.error("Failed to create chat_thread in Supabase:", error.message);
+            } else if (createdThread) {
+                ongoingThreadMatchRecord.chatId = createdThread.chat_id || createdThread.id || newChatId;
+            }
+        }
+
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
     }
-    
-    APP_STATE.activeChatTargetUserHash = targetVendorOwnerUidTokenKey;
-    navigateToPage('messages');
-    activateMessengerConversationWorkspaceSessionBlock(targetVendorOwnerUidTokenKey);
+
+    APP_STATE.activeChatTargetUserHash = targetUid;
+    navigateToPage("messages");
+    activateMessengerConversationWorkspaceSessionBlock(targetUid);
 }
 
 function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUidValue) {
-    APP_STATE.activeChatTargetUserHash = targetCounterpartyUidValue;
-    
-    document.getElementById("chat-pane-empty-notice").classList.add("hidden-node");
+    const targetUid = String(targetCounterpartyUidValue || "");
+    if (!targetUid) return;
+
+    APP_STATE.activeChatTargetUserHash = targetUid;
+
+    document.getElementById("chat-pane-empty-notice")?.classList.add("hidden-node");
     const activeWorkspaceBlockNode = document.getElementById("chat-pane-active-view");
-    activeWorkspaceBlockNode.classList.remove("hidden-node");
-    document.getElementById("chat-conversation-pane")?.classList.add("phone-active-thread");
-    if(APP_STATE.deviceMode === 'phone') {
-         document.getElementById("chat-conversation-pane").classList.add("phone-active-thread");
+    activeWorkspaceBlockNode?.classList.remove("hidden-node");
+
+    const conversationPane = document.getElementById("chat-conversation-pane");
+    if (conversationPane) {
+        conversationPane.classList.add("phone-active-thread");
     }
 
     const targetToolbarNodeElement = document.getElementById("chat-window-top-toolbar");
-    if (targetCounterpartyUidValue === 'broadcast_personal' || targetCounterpartyUidValue === 'broadcast_business') {
-        const headlineLabel = targetCounterpartyUidValue === 'broadcast_personal' ?
-            'Broadcast to All Personal Accounts' : 'Broadcast to All Business Accounts';
+    if (!targetToolbarNodeElement) return;
+
+    // Ensure the outer toolbar container itself does not stay white
+    targetToolbarNodeElement.style.background = "transparent";
+    targetToolbarNodeElement.style.backgroundColor = "transparent";
+
+    const headerGradientStyle =
+        "background: linear-gradient(135deg, #1E3A8A 0%, #0044cc 55%, #10B981 100%) !important; color: #FFFFFF !important;";
+
+    const defaultAvatar =
+        "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ffffff'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
+
+    if (targetUid === "broadcast_personal" || targetUid === "broadcast_business") {
+        const headlineLabel =
+            targetUid === "broadcast_personal"
+                ? "Broadcast to All Personal Accounts"
+                : "Broadcast to All Business Accounts";
+
         targetToolbarNodeElement.innerHTML = `
-            <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; background-color: #2c5282; color:var(--fort-white-pure); padding:8px 14px;" class="rounded-rect">
-                <div style="display:flex; align-items:center; gap:10px;">
-                    <span style="font-weight:700; font-size:0.95rem;">📢 ${headlineLabel}</span>
+            <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; ${headerGradientStyle} padding:8px 14px;" class="rounded-rect chat-header-gradient">
+                <div style="display:flex; align-items:center; gap:10px; color:#FFFFFF;">
+                    <button onclick="event.stopPropagation(); closePhoneConversationOverlayViewBlock()" class="mobile-close-chat-btn" style="background:none; border:none; color:#FFFFFF !important; font-size:1.3rem; margin-right:8px; padding: 0 5px; cursor:pointer;">
+                        ←
+                    </button>
+                    <span style="font-weight:700; font-size:0.95rem; color:#FFFFFF !important;">📢 ${headlineLabel}</span>
                 </div>
             </div>
         `;
     } else {
-        const counterpartyUserRecord = SYSTEM_DATABASE.users.find(u => u.uid === targetCounterpartyUidValue);
+        const usersList = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+        const counterpartyUserRecord = usersList.find(
+            u => String(u.uid || u.id || "") === targetUid
+        );
+
+        const rawName =
+            counterpartyUserRecord?.identityName ||
+            counterpartyUserRecord?.businessName ||
+            "Fort Mart User";
+        const safeName = typeof escapeHtml === "function" ? escapeHtml(rawName) : rawName;
+        const avatarSrc = counterpartyUserRecord?.avatar || defaultAvatar;
+        const safeTargetUidAttr = targetUid.replace(/'/g, "\\'");
+
         targetToolbarNodeElement.innerHTML = `
-            <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; background-color: var(--fort-blue-primary); color:var(--fort-white-pure); padding:8px 14px;" class="rounded-rect">
-                <div style="display:flex; align-items:center; gap:10px; cursor:pointer;" onclick="launchDetailedUserProfileContextOverlaySummaryModal('${targetCounterpartyUidValue}')">
-                    <button onclick="event.stopPropagation(); closePhoneConversationOverlayViewBlock()" class="mobile-close-chat-btn" style="background:none; border:none; color:#fff; font-size:1.3rem; margin-right:8px; padding: 0 5px; cursor:pointer;">
+            <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; ${headerGradientStyle} padding:8px 14px;" class="rounded-rect chat-header-gradient">
+                <div style="display:flex; align-items:center; gap:10px; cursor:pointer; color:#FFFFFF;" onclick="launchDetailedUserProfileContextOverlaySummaryModal('${safeTargetUidAttr}')">
+                    <button onclick="event.stopPropagation(); closePhoneConversationOverlayViewBlock()" class="mobile-close-chat-btn" style="background:none; border:none; color:#FFFFFF !important; font-size:1.3rem; margin-right:8px; padding: 0 5px; cursor:pointer;">
                         ←
                     </button>
-                    <img src="${counterpartyUserRecord.avatar || 'data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 24 24\' fill=\'%23ffffff\'><path d=\'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z\'/></svg>'}" style="width:32px; height:32px;" class="circle-container" alt="User Avatar Image Context">
-                    <span style="font-weight:600; font-size:0.9rem;">${counterpartyUserRecord.identityName}</span>
+                    <img src="${avatarSrc}" onerror="this.src='${defaultAvatar}'" style="width:32px; height:32px; object-fit:cover; border:2px solid rgba(255,255,255,0.85);" class="circle-container" alt="User Avatar Image Context">
+                    <span style="font-weight:600; font-size:0.9rem; color:#FFFFFF !important;">${safeName}</span>
                 </div>
                 <div class="toolbar-buttons-sets" style="display:flex; gap:8px;">
                     <button class="btn-danger" style="padding:4px 10px; font-size:0.75rem;" onclick="executeWipeEntireDialogueLogsHistoryContextChain()">Clear Chat</button>
@@ -2815,7 +3147,9 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
         `;
     }
 
-    refreshMessengerActiveStreamBubblesDisplayList();
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+        refreshMessengerActiveStreamBubblesDisplayList();
+    }
 }
 
 function closePhoneConversationOverlayViewBlock() {
@@ -2825,70 +3159,126 @@ function closePhoneConversationOverlayViewBlock() {
     renderUserConversationsLogRoster();
 }    
 
+function formatChatMessageTime(msg) {
+    if (msg && msg.createdAt) {
+        const parsed = new Date(msg.createdAt);
+        if (!Number.isNaN(parsed.getTime())) {
+            return parsed.toLocaleTimeString([], {
+                day: "2-digit",
+                month: "2-digit",
+                year: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit"
+            });
+        }
+    }
+    const timePart = msg && msg.timestamp ? String(msg.timestamp) : "";
+    const datePart = msg && msg.Date ? ` ${String(msg.Date)}` : "";
+    return `${timePart}${datePart}`.trim();
+}
+
+function isSafeMediaSrc(src) {
+    if (!src || typeof src !== "string") return false;
+    const trimmed = src.trim();
+    return (
+        trimmed.startsWith("https://") ||
+        trimmed.startsWith("http://") ||
+        trimmed.startsWith("data:image/") ||
+        trimmed.startsWith("data:video/") ||
+        trimmed.startsWith("blob:")
+    );
+}
+
 function refreshMessengerActiveStreamBubblesDisplayList() {
     const streamTargetBoxNode = document.getElementById("chat-bubble-stream-area");
-    if(!streamTargetBoxNode) return;
-    
+    if (!streamTargetBoxNode) return;
+
+    const escapeText = typeof escapeRosterHtml === "function"
+        ? escapeRosterHtml
+        : (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+    const distanceFromBottom = streamTargetBoxNode.scrollHeight - streamTargetBoxNode.scrollTop - streamTargetBoxNode.clientHeight;
+    const wasNearBottom = distanceFromBottom <= 80;
+
     streamTargetBoxNode.innerHTML = "";
-    
-    if(!APP_STATE.activeChatTargetUserHash || !APP_STATE.currentUser) return;
-    
-    if (APP_STATE.activeChatTargetUserHash === 'broadcast_personal' || APP_STATE.activeChatTargetUserHash === 'broadcast_business') {
+
+    const currentUid = APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id;
+    const targetUid = APP_STATE?.activeChatTargetUserHash;
+    if (!targetUid || !currentUid) return;
+
+    const currentUidStr = String(currentUid);
+    const targetUidStr = String(targetUid);
+
+    if (targetUidStr === "broadcast_personal" || targetUidStr === "broadcast_business") {
         streamTargetBoxNode.innerHTML = `<div class='empty-placeholder' style='align-self:center; margin:auto;'><p style='color:#2b6cb0; font-size:0.88rem; font-weight:600;'>System Broadcast Terminal Mode Active.<br><span style='font-weight:400; color:var(--fort-gray-slate); font-size:0.8rem;'>Messages pushed through this form pipeline will automatically populate all designated account communication channels.</span></p></div>`;
         return;
     }
-    
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if(!operationalThreadRecordData || operationalThreadRecordData.messageLog.length === 0) {
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUidStr) &&
+        c.dynamicParticipants.map(String).includes(targetUidStr)
+    );
+
+    const messageLog = Array.isArray(operationalThreadRecordData?.messageLog)
+        ? operationalThreadRecordData.messageLog
+        : [];
+
+    if (messageLog.length === 0) {
         streamTargetBoxNode.innerHTML = `<div class='empty-placeholder' style='align-self:center; margin:auto;'><p style='color:var(--fort-gray-slate); font-size:0.85rem;'>Dialogue stream initialized. Type message lines below to execute securely transmitted communication.</p></div>`;
         return;
     }
-    
-    operationalThreadRecordData.messageLog.forEach(msg => {
-        if (msg.deletedBy && msg.deletedBy.includes(APP_STATE.currentUser.uid)) return;
 
-        const outboundFlagCondition = msg.senderUid === APP_STATE.currentUser.uid;
-        const failedTransmissionFlag = msg.status === 'failed';
-        
+    messageLog.forEach(msg => {
+        if (!msg) return;
+        if (Array.isArray(msg.deletedBy) && msg.deletedBy.map(String).includes(currentUidStr)) return;
+
+        const outboundFlagCondition = String(msg.senderUid) === currentUidStr;
+        const failedTransmissionFlag = msg.status === "failed";
+        const safeMid = escapeText(msg.mid);
+        const safeText = escapeText(msg.text || "");
+        const safeMediaUrl = isSafeMediaSrc(msg.fileData) ? escapeText(msg.fileData) : "";
+
         const bubbleWrapperElementNode = document.createElement("div");
-        // Inject failed structural state layout rules
-        bubbleWrapperElementNode.className = `chat-bubble-node rounded-rect ${outboundFlagCondition ? 'outgoing-msg' : 'incoming-msg'} ${failedTransmissionFlag ? 'transmission-failed-node' : ''}`;
-        
-        let dynamicTicksLayoutHTML = "";        
+        bubbleWrapperElementNode.className = `chat-bubble-node rounded-rect ${outboundFlagCondition ? "outgoing-msg" : "incoming-msg"} ${failedTransmissionFlag ? "transmission-failed-node" : ""}`;
+
+        let dynamicTicksLayoutHTML = "";
         let bodyLayoutHTML = "";
         let downloadControlHTML = "";
-        
+
         if (msg.isDeletedForAll) {
             bodyLayoutHTML = `<p style="word-break:break-word; font-style:italic; opacity:0.75;">This message was deleted</p>`;
         } else if (msg.isFile) {
-            if (msg.isImage) {
+            if (msg.isImage && safeMediaUrl) {
                 bodyLayoutHTML = `
                     <div style="display: block;">
-                        <img src="${msg.fileData}" class="msg-image-preview" style="max-width: 200px; max-height: 200px; border-radius: 6px; display: block; margin-bottom: 4px;" alt="Image File Payload">
-                        <p style="word-break:break-word; font-size:0.78rem; color:inherit; opacity:0.85; margin:0; display:flex; align-items:center; gap:4px;">🖼️ ${msg.text}</p>
+                        <img src="${safeMediaUrl}" class="msg-image-preview" style="max-width: 200px; max-height: 200px; border-radius: 6px; display: block; margin-bottom: 4px;" alt="${safeText || "Image File Payload"}">
+                        <p style="word-break:break-word; font-size:0.78rem; color:inherit; opacity:0.85; margin:0; display:flex; align-items:center; gap:4px;">🖼️ ${safeText}</p>
                     </div>
                 `;
-            } else if (msg.isVideo) {
+            } else if (msg.isVideo && safeMediaUrl) {
                 bodyLayoutHTML = `
                     <div style="display: block; position: relative; max-width: 240px; border-radius: 6px; overflow: hidden; background: #000; margin-bottom: 4px;">
-                        <video src="${msg.fileData}" style="width: 100%; height: auto; display: block; pointer-events: none;" preload="metadata"></video>
+                        <video src="${safeMediaUrl}" style="width: 100%; height: auto; display: block; pointer-events: none;" preload="metadata"></video>
                         <div style="position: absolute; top:0; left:0; width:100%; height:100%; display:flex; align-items:center; justify-content:center; background: rgba(0,0,0,0.35);">
                             <span style="font-size: 2rem; color: #fff; opacity: 0.85;">▶</span>
                         </div>
-                     </div>
-                    <p style="word-break:break-word; font-size:0.78rem; color:inherit; opacity:0.85; margin:0; display:flex; align-items:center; gap:4px;">🎥 ${msg.text}</p>
+                    </div>
+                    <p style="word-break:break-word; font-size:0.78rem; color:inherit; opacity:0.85; margin:0; display:flex; align-items:center; gap:4px;">🎥 ${safeText}</p>
                 `;
             } else {
                 let documentBadgeSVGHTML = "";
-                const absoluteFileExtensionToken = msg.text.split('.').pop().toLowerCase();
-                
-                if (absoluteFileExtensionToken === 'pdf') {
+                const rawName = String(msg.text || "");
+                const extensionToken = rawName.includes(".") ? rawName.split(".").pop().toLowerCase() : "";
+
+                if (extensionToken === "pdf") {
                     documentBadgeSVGHTML = `
                         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="margin-bottom:2px;">
                             <path d="M19 3H5C3.9 3 3 3.9 3 5V19C3 20.1 3.9 21 5 21H19C20.1 21 21 20.1 21 19V5C21 3.9 20.1 3 19 3ZM11.5 9.5C11.5 10.33 10.83 11 10 11H8.5V12.5H7V7H10C10.83 7 11.5 7.67 11.5 8.5V9.5ZM17 8.5C17 9.88 15.88 11 14.5 11H13V7H14.5C15.88 7 17 8.12 17 8.5ZM21 15H19.5V14H21V12.5H19.5V11.5H21V10H18V16H21V15Z" fill="#E53E3E"/>
                             <path d="M8.5 8.5H10V9.5H8.5V8.5ZM14.5 8.5H15.5V9.5H14.5V8.5Z" fill="#E53E3E"/>
                         </svg>`;
-                } else if (absoluteFileExtensionToken === 'txt') {
+                } else if (extensionToken === "txt") {
                     documentBadgeSVGHTML = `
                         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="margin-bottom:2px;">
                             <path d="M14 2H6C4.9 2 4 2.9 4 4V20C4 21.1 4.9 22 6 22H18C19.1 22 20 21.1 20 20V8L14 2ZM16 18H8V16H16V18ZM16 14H8V12H16V14ZM13 9V3.5L18.5 9H13Z" fill="#4A5568"/>
@@ -2899,110 +3289,348 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
                             <path d="M14 2H6C4.9 2 4.01 2.9 4.01 4L4 20C4 21.1 4.9 22 6 22H18C19.1 22 20 21.1 20 20V8L14 2ZM12 18C9.79 18 8 16.21 8 14C8 11.79 9.79 10 12 10C14.21 10 16 11.79 16 14C16 16.21 14.21 18 12 18Z" fill="#3182CE"/>
                         </svg>`;
                 }
-                
+
                 bodyLayoutHTML = `
                     <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(0,0,0,0.05); padding: 10px; border-radius: 6px; min-width: 120px;">
                         ${documentBadgeSVGHTML}
-                        <p style="word-break:break-word; font-weight:600; font-size:0.82rem; margin:4px 0 0 0; text-align:center;">${msg.text}</p>
+                        <p style="word-break:break-word; font-weight:600; font-size:0.82rem; margin:4px 0 0 0; text-align:center;">${safeText}</p>
                     </div>
                 `;
             }
-            if (!failedTransmissionFlag) {
-                downloadControlHTML = `<button class="msg-action-btn" onclick="executeMessageFileDownloadTracker('${msg.mid}')">📥 Download</button>`;
+
+            if (!failedTransmissionFlag && safeMediaUrl) {
+                downloadControlHTML = `<button class="msg-action-btn" onclick="executeMessageFileDownloadTracker('${safeMid}')">📥 Download</button>`;
             }
         } else {
-            bodyLayoutHTML = `<p style="word-break:break-word;">${msg.text}</p>`;
+            bodyLayoutHTML = `<p style="word-break:break-word;">${safeText}</p>`;
         }
-        
-        // --- FEATURE: PURGE CONTROLS WITH VALIDITY RUNTIME EVALUATION ---
+
         let deleteForAllControlHTML = "";
         let retryControlHTML = "";
-        
+
         if (failedTransmissionFlag) {
-            retryControlHTML = `<button class="msg-action-btn" style="color:#e53e3e; font-weight:700;" onclick="executeRetryMessageTransmissionPipeline('${msg.mid}')">🔄 Retry</button>`;
+            retryControlHTML = `<button class="msg-action-btn" style="color:#e53e3e; font-weight:700;" onclick="executeRetryMessageTransmissionPipeline('${safeMid}')">🔄 Retry</button>`;
         } else if (outboundFlagCondition && !msg.isDeletedForAll) {
-            deleteForAllControlHTML = `<button class="msg-action-btn" style="color:#c53030; font-weight:700;" onclick="executeSelectedBubbleMessagePurgeForAll('${msg.mid}')">💥 Delete for All</button>`;
+            deleteForAllControlHTML = `<button class="msg-action-btn" style="color:#c53030; font-weight:700;" onclick="executeSelectedBubbleMessagePurgeForAll('${safeMid}')">💥 Delete for All</button>`;
         }
-        
+
         let actionControlsMenuHTML = "";
         if (!msg.isDeletedForAll) {
             actionControlsMenuHTML = `
                 <div class="msg-hover-actions">
                     ${retryControlHTML}
-                    <button class="msg-action-btn" onclick="executeMessageTextCopyClipboard('${msg.mid}')">📋 Copy</button>
+                    <button class="msg-action-btn" onclick="executeMessageTextCopyClipboard('${safeMid}')">📋 Copy</button>
                     ${downloadControlHTML}
-                    <button class="msg-action-btn" style="color:#9b2c2c;" onclick="executeSelectedBubbleMessagePurge('${msg.mid}')">🗑️ Delete</button>
+                    <button class="msg-action-btn" style="color:#9b2c2c;" onclick="executeSelectedBubbleMessagePurge('${safeMid}')">🗑️ Delete</button>
                     ${deleteForAllControlHTML}
                 </div>
             `;
         }
-        
+
+        const formattedTimeLabel = escapeText(formatChatMessageTime(msg));
+
         bubbleWrapperElementNode.innerHTML = `
             ${bodyLayoutHTML}
             <div class="msg-meta-row">
-                <span>${msg.timestamp}</span> 
-                <span>${msg.Date || ''}</span>
+                <span>${formattedTimeLabel}</span>
                 ${dynamicTicksLayoutHTML}
             </div>
             ${actionControlsMenuHTML}
         `;
         streamTargetBoxNode.appendChild(bubbleWrapperElementNode);
     });
-    
-    streamTargetBoxNode.scrollTop = streamTargetBoxNode.scrollHeight;
+
+    if (wasNearBottom || streamTargetBoxNode.scrollTop === 0) {
+        streamTargetBoxNode.scrollTop = streamTargetBoxNode.scrollHeight;
+    }
 }
 
-function sendChatMessageDirect() {
+async function sendChatMessageDirect() {
     const textInputNodeElement = document.getElementById("chat-text-input-field");
+    if (!textInputNodeElement) return;
+
     const enteredMessageTextString = textInputNodeElement.value.trim();
-    if(enteredMessageTextString === "" || !APP_STATE.currentUser || !APP_STATE.activeChatTargetUserHash) return;
-    
-    // --- FEATURE: EXECUTE DISPATCH BROADCAST PROCESSOR PIPELINES ---
-    if (APP_STATE.activeChatTargetUserHash === 'broadcast_personal' || APP_STATE.activeChatTargetUserHash === 'broadcast_business') {
-        executeSystemWideBroadcastTransmission(enteredMessageTextString, null);
+    const currentUid = APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id;
+    const targetUid = APP_STATE?.activeChatTargetUserHash;
+
+    if (enteredMessageTextString === "" || !currentUid || !targetUid) return;
+
+    const currentUidStr = String(currentUid);
+    const targetUidStr = String(targetUid);
+
+    if (targetUidStr === "broadcast_personal" || targetUidStr === "broadcast_business") {
+        if (typeof executeSystemWideBroadcastTransmission === "function") {
+            executeSystemWideBroadcastTransmission(enteredMessageTextString, null);
+        }
         textInputNodeElement.value = "";
         return;
     }
-    
-    if(APP_STATE.activeChatTargetUserHash === 'admin') {
-         showTopRightToast("The Fort Mart profile can't be replied.", "info");
-         textInputNodeElement.value = "";
-         return;
-    }
-    
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if(operationalThreadRecordData) {
-        // Simulating error flags toggle rule for development evaluation testing environments
-        // To verify the failed state, you can manually push objects with status: "failed"
-        const generatedMessageInstance = {
-            mid: "m_" + Date.now(),
-            senderUid: APP_STATE.currentUser.uid,
-            text: enteredMessageTextString,
-            timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
-        };
-        
-        operationalThreadRecordData.messageLog.push(generatedMessageInstance);
+
+    if (targetUidStr === "admin") {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("The Fort Mart profile can't be replied.", "info");
+        }
         textInputNodeElement.value = "";
+        return;
+    }
+
+    if (!Array.isArray(SYSTEM_DATABASE.chats)) {
+        SYSTEM_DATABASE.chats = [];
+    }
+
+    let operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUidStr) &&
+        c.dynamicParticipants.map(String).includes(targetUidStr)
+    );
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    const nowIso = new Date().toISOString();
+    const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+        day: "2-digit",
+        month: "2-digit",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
+
+    if (!operationalThreadRecordData) {
+        const newChatId = `chat_${currentUidStr}_${targetUidStr}_${Date.now()}`;
+        const participants = [currentUidStr, targetUidStr];
+
+        operationalThreadRecordData = {
+            chatId: newChatId,
+            dynamicParticipants: participants,
+            messageLog: []
+        };
+        SYSTEM_DATABASE.chats.push(operationalThreadRecordData);
+
+        if (db) {
+            const { data: createdThread, error: threadErr } = await db
+                .from("chat_threads")
+                .insert([{
+                    chat_id: newChatId,
+                    participant_a: currentUidStr,
+                    participant_b: targetUidStr,
+                    participants,
+                    created_at: nowIso,
+                    updated_at: nowIso
+                }])
+                .select()
+                .maybeSingle();
+
+            if (threadErr) {
+                console.error("Failed to create chat_thread before sending:", threadErr.message);
+            } else if (createdThread?.chat_id) {
+                operationalThreadRecordData.chatId = createdThread.chat_id;
+            }
+        }
+    }
+
+    const generatedMessageInstance = {
+        mid: "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        senderUid: currentUidStr,
+        text: enteredMessageTextString,
+        createdAt: nowIso,
+        timestamp: formattedTimestamp,
+        status: "sending"
+    };
+
+    operationalThreadRecordData.messageLog.push(generatedMessageInstance);
+    textInputNodeElement.value = "";
+
+    if (typeof renderUserConversationsLogRoster === "function") {
         renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
         refreshMessengerActiveStreamBubblesDisplayList();
-        syncPlatformDatabaseStateToWebStorage();
-        
+    }
+
+    if (!db) {
+        generatedMessageInstance.status = "failed";
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        return;
+    }
+
+    const threadId = operationalThreadRecordData.chatId;
+
+    const { error: insertErr } = await db
+        .from("chat_messages")
+        .insert([{
+            mid: generatedMessageInstance.mid,
+            chat_id: threadId,
+            sender_uid: currentUidStr,
+            text: enteredMessageTextString,
+            is_file: false,
+            is_image: false,
+            is_video: false,
+            file_url: null,
+            file_path: null,
+            deleted_by: [],
+            is_deleted_for_all: false,
+            created_at: nowIso,
+            display_timestamp: formattedTimestamp
+        }]);
+
+    if (insertErr) {
+        console.error("Failed to insert message into chat_messages:", insertErr.message);
+        generatedMessageInstance.status = "failed";
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Message failed to send. Tap Retry on the bubble.", "error");
+        }
+    } else {
+        delete generatedMessageInstance.status;
+        await db
+            .from("chat_threads")
+            .update({ updated_at: nowIso })
+            .eq("chat_id", threadId);
+
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        if (typeof executeAutoReplyEvaluationProcessFrame === "function") {
+            executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData);
+        }
+    }
+
+    if (typeof renderUserConversationsLogRoster === "function") {
+        renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+        refreshMessengerActiveStreamBubblesDisplayList();
     }
 }
 
 // --- FEATURE: RETRY DISPATCH CHANNEL RE-TRIGGER PIPELINE ---
-function executeRetryMessageTransmissionPipeline(messageIdentifierKey) {
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if (!operationalThreadRecordData) return;
-    
-    const targetFailedMessageNode = operationalThreadRecordData.messageLog.find(m => m.mid === messageIdentifierKey);
-    if (targetFailedMessageNode && targetFailedMessageNode.status === 'failed') {
-        targetFailedMessageNode.timestamp = new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
-        
+async function executeRetryMessageTransmissionPipeline(messageIdentifierKey) {
+    const currentUid = APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id;
+    const targetUid = APP_STATE?.activeChatTargetUserHash;
+    if (!currentUid || !targetUid || !messageIdentifierKey) return;
+
+    const currentUidStr = String(currentUid);
+    const targetUidStr = String(targetUid);
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUidStr) &&
+        c.dynamicParticipants.map(String).includes(targetUidStr)
+    );
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) return;
+
+    const targetFailedMessageNode = operationalThreadRecordData.messageLog.find(
+        m => m && String(m.mid) === String(messageIdentifierKey)
+    );
+    if (!targetFailedMessageNode || targetFailedMessageNode.status !== "failed") return;
+
+    const nowIso = new Date().toISOString();
+    const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+        day: "2-digit",
+        month: "2-digit",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
+
+    targetFailedMessageNode.createdAt = nowIso;
+    targetFailedMessageNode.timestamp = formattedTimestamp;
+    targetFailedMessageNode.status = "sending";
+
+    if (typeof renderUserConversationsLogRoster === "function") {
         renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
         refreshMessengerActiveStreamBubblesDisplayList();
-        syncPlatformDatabaseStateToWebStorage();
-        
+    }
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        targetFailedMessageNode.status = "failed";
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        return;
+    }
+
+    let threadId = operationalThreadRecordData.chatId;
+    if (!threadId) {
+        threadId = `chat_${currentUidStr}_${targetUidStr}_${Date.now()}`;
+        operationalThreadRecordData.chatId = threadId;
+        await db
+            .from("chat_threads")
+            .insert([{
+                chat_id: threadId,
+                participant_a: currentUidStr,
+                participant_b: targetUidStr,
+                participants: [currentUidStr, targetUidStr],
+                created_at: nowIso,
+                updated_at: nowIso
+            }]);
+    }
+
+    const isFile = Boolean(targetFailedMessageNode.isFile);
+    const isImage = Boolean(targetFailedMessageNode.isImage);
+    const isVideo = Boolean(targetFailedMessageNode.isVideo);
+
+    let fileUrl = targetFailedMessageNode.fileUrl || null;
+    let filePath = targetFailedMessageNode.filePath || null;
+
+    if (isFile && !fileUrl && targetFailedMessageNode.fileData && typeof uploadChatAttachmentToSupabaseStorage === "function") {
+        fileUrl = await uploadChatAttachmentToSupabaseStorage(
+            targetFailedMessageNode.fileData,
+            targetFailedMessageNode.text || "attachment"
+        );
+    }
+
+    const { error: insertErr } = await db
+        .from("chat_messages")
+        .upsert([{
+            mid: String(targetFailedMessageNode.mid),
+            chat_id: threadId,
+            sender_uid: String(targetFailedMessageNode.senderUid || currentUidStr),
+            text: targetFailedMessageNode.text || "",
+            is_file: isFile,
+            is_image: isImage,
+            is_video: isVideo,
+            file_url: fileUrl,
+            file_path: filePath,
+            deleted_by: Array.isArray(targetFailedMessageNode.deletedBy) ? targetFailedMessageNode.deletedBy : [],
+            is_deleted_for_all: Boolean(targetFailedMessageNode.isDeletedForAll),
+            created_at: nowIso,
+            display_timestamp: formattedTimestamp
+        }], { onConflict: "mid" });
+
+    if (insertErr) {
+        console.error("Retry failed to insert message into chat_messages:", insertErr.message);
+        targetFailedMessageNode.status = "failed";
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Retry failed. Please check your connection.", "error");
+        }
+    } else {
+        delete targetFailedMessageNode.status;
+        if (fileUrl) targetFailedMessageNode.fileUrl = fileUrl;
+        if (filePath) targetFailedMessageNode.filePath = filePath;
+
+        await db
+            .from("chat_threads")
+            .update({ updated_at: nowIso })
+            .eq("chat_id", threadId);
+
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Message resent successfully.", "success");
+        }
+    }
+
+    if (typeof renderUserConversationsLogRoster === "function") {
+        renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+        refreshMessengerActiveStreamBubblesDisplayList();
     }
 }
 
@@ -3016,219 +3644,825 @@ function triggerMessageAttachedFileBrowserLink() {
     }
 }
 
-function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) {
-    if (!inputNodeContextElement.files || inputNodeContextElement.files.length === 0) return;
-    if (!APP_STATE.currentUser || !APP_STATE.activeChatTargetUserHash) return;
-    if (APP_STATE.activeChatTargetUserHash === 'admin') {
-         showTopRightToast("The Fort Mart profile can't be replied.", "info");
-         inputNodeContextElement.value = "";
-         return;
-    }
-    
+async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) {
+    if (!inputNodeContextElement || !inputNodeContextElement.files || inputNodeContextElement.files.length === 0) return;
+
     const singleFileReference = inputNodeContextElement.files[0];
-    const checkIsImageFormatCondition = singleFileReference.type.startsWith('image/');
-    const checkIsVideoFormatCondition = singleFileReference.type.startsWith('video/');
-    
-    const fileStorageProcessingReader = new FileReader();
-    
-    fileStorageProcessingReader.onload = function(readerEvent) {
-        const transportFilePayloadConfig = {
-            isFile: true,
-            isImage: checkIsImageFormatCondition,
-            isVideo: checkIsVideoFormatCondition,
-            fileData: readerEvent.target.result
-        };
+    inputNodeContextElement.value = "";
 
-        if (APP_STATE.activeChatTargetUserHash === 'broadcast_personal' || APP_STATE.activeChatTargetUserHash === 'broadcast_business') {
-            executeSystemWideBroadcastTransmission(singleFileReference.name, transportFilePayloadConfig);
-            inputNodeContextElement.value = "";
-            return;
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid) return;
+
+    if (targetUid === "admin") {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("The Fort Mart profile can't be replied.", "info");
         }
+        return;
+    }
 
-        const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-        if (operationalThreadRecordData) {
-            operationalThreadRecordData.messageLog.push({
-                mid: "m_file_" + Date.now(),
-                senderUid: APP_STATE.currentUser.uid,
-                text: singleFileReference.name,
+    const isImage = singleFileReference.type.startsWith("image/");
+    const isVideo = singleFileReference.type.startsWith("video/");
+
+    // Broadcast flow
+    if (targetUid === "broadcast_personal" || targetUid === "broadcast_business") {
+        const fileDataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = e => resolve(e.target.result);
+            reader.onerror = reject;
+            reader.readAsDataURL(singleFileReference);
+        });
+
+        if (typeof executeSystemWideBroadcastTransmission === "function") {
+            executeSystemWideBroadcastTransmission(singleFileReference.name, {
                 isFile: true,
-                isImage: checkIsImageFormatCondition,
-                isVideo: checkIsVideoFormatCondition,
-                fileData: readerEvent.target.result,
-                timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+                isImage,
+                isVideo,
+                fileData: fileDataUrl
             });
-            inputNodeContextElement.value = "";
-            renderUserConversationsLogRoster();
-            refreshMessengerActiveStreamBubblesDisplayList();
-            syncPlatformDatabaseStateToWebStorage();
-            
         }
+        return;
+    }
+
+    if (!Array.isArray(SYSTEM_DATABASE.chats)) {
+        SYSTEM_DATABASE.chats = [];
+    }
+
+    let thread = SYSTEM_DATABASE.chats.find(c =>
+        Array.isArray(c.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    const nowIso = new Date().toISOString();
+    const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+        day: "2-digit",
+        month: "2-digit",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
+
+    if (!thread) {
+        const newChatId = `chat_${currentUid}_${targetUid}_${Date.now()}`;
+        const participants = [currentUid, targetUid];
+        thread = {
+            chatId: newChatId,
+            dynamicParticipants: participants,
+            messageLog: []
+        };
+        SYSTEM_DATABASE.chats.push(thread);
+
+        if (db) {
+            const { data: createdThread, error: threadErr } = await db
+                .from("chat_threads")
+                .insert([{
+                    chat_id: newChatId,
+                    participant_a: currentUid,
+                    participant_b: targetUid,
+                    participants,
+                    created_at: nowIso,
+                    updated_at: nowIso
+                }])
+                .select()
+                .maybeSingle();
+
+            if (threadErr) {
+                console.error("Failed to create chat_thread for attachment:", threadErr.message);
+            } else if (createdThread?.chat_id) {
+                thread.chatId = createdThread.chat_id;
+            }
+        }
+    }
+
+    const mid = "m_file_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+    const localMessage = {
+        mid,
+        senderUid: currentUid,
+        text: singleFileReference.name,
+        isFile: true,
+        isImage,
+        isVideo,
+        fileUrl: "",
+        filePath: null,
+        fileData: "",
+        createdAt: nowIso,
+        timestamp: formattedTimestamp,
+        status: "sending"
     };
-    
-    fileStorageProcessingReader.readAsDataURL(singleFileReference);
+
+    thread.messageLog.push(localMessage);
+    if (typeof renderUserConversationsLogRoster === "function") renderUserConversationsLogRoster();
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") refreshMessengerActiveStreamBubblesDisplayList();
+
+    let uploadedUrl = "";
+    if (typeof uploadChatAttachmentToSupabaseStorage === "function") {
+        uploadedUrl = await uploadChatAttachmentToSupabaseStorage(singleFileReference, singleFileReference.name);
+    }
+
+    if (uploadedUrl) {
+        localMessage.fileUrl = uploadedUrl;
+        localMessage.fileData = uploadedUrl;
+    } else {
+        // Fallback preview if upload failed so Retry can still attempt upload
+        localMessage.fileData = await new Promise(resolve => {
+            const reader = new FileReader();
+            reader.onload = e => resolve(e.target.result || "");
+            reader.onerror = () => resolve("");
+            reader.readAsDataURL(singleFileReference);
+        });
+    }
+
+    if (!db || !uploadedUrl) {
+        localMessage.status = "failed";
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Attachment upload failed. Tap Retry on the message.", "error");
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") refreshMessengerActiveStreamBubblesDisplayList();
+        return;
+    }
+
+    const { error: insertErr } = await db
+        .from("chat_messages")
+        .insert([{
+            mid,
+            chat_id: thread.chatId,
+            sender_uid: currentUid,
+            text: singleFileReference.name,
+            is_file: true,
+            is_image: isImage,
+            is_video: isVideo,
+            file_url: uploadedUrl,
+            file_path: localMessage.filePath,
+            deleted_by: [],
+            is_deleted_for_all: false,
+            created_at: nowIso,
+            display_timestamp: formattedTimestamp
+        }]);
+
+    if (insertErr) {
+        console.error("Failed to save file message to chat_messages:", insertErr.message);
+        localMessage.status = "failed";
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Failed to send attachment. Tap Retry on the message.", "error");
+        }
+    } else {
+        delete localMessage.status;
+        await db
+            .from("chat_threads")
+            .update({ updated_at: nowIso })
+            .eq("chat_id", thread.chatId);
+
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+    }
+
+    if (typeof renderUserConversationsLogRoster === "function") renderUserConversationsLogRoster();
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") refreshMessengerActiveStreamBubblesDisplayList();
 }
 
 /**
  * --- FEATURE: ADMIN BROADCAST ROUTING SYSTEM ENGINE ---
  */
-function executeSystemWideBroadcastTransmission(textPayloadString, filePackageConfigObject) {
+async function executeSystemWideBroadcastTransmission(textPayloadString, filePackageConfigObject) {
     const targetGroupString = APP_STATE.activeChatTargetUserHash === 'broadcast_personal' ? 'personal' : 'business';
-    const destinationAccountsArray = SYSTEM_DATABASE.users.filter(u => u.accountType === targetGroupString && u.uid !== 'admin');
+    const usersList = Array.isArray(SYSTEM_DATABASE.users) ? SYSTEM_DATABASE.users : [];
+
+    const destinationAccountsArray = usersList.filter(u => {
+        if (!u) return false;
+        const uid = String(u.uid || u.id || '');
+        const accType = u.accountType || u.account_type;
+        return uid && uid !== 'admin' && accType === targetGroupString;
+    });
+
     if (destinationAccountsArray.length === 0) {
-        showTopRightToast("Broadcast processing aborted. There are no target accounts.", "error");
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Broadcast processing aborted. There are no target accounts.", "error");
+        }
         return;
     }
-    
+
+    if (!Array.isArray(SYSTEM_DATABASE.chats)) {
+        SYSTEM_DATABASE.chats = [];
+    }
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    const nowIso = new Date().toISOString();
+    const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+        day: '2-digit',
+        month: '2-digit',
+        year: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
+    });
+
+    let uploadedFileUrl = null;
+    const isFile = Boolean(filePackageConfigObject && filePackageConfigObject.isFile);
+    const isImage = Boolean(filePackageConfigObject && filePackageConfigObject.isImage);
+    const isVideo = Boolean(filePackageConfigObject && filePackageConfigObject.isVideo);
+
+    if (isFile && filePackageConfigObject.fileData) {
+        if (typeof uploadChatAttachmentToSupabaseStorage === "function") {
+            uploadedFileUrl = await uploadChatAttachmentToSupabaseStorage(
+                filePackageConfigObject.fileData,
+                textPayloadString || "broadcast_attachment"
+            );
+        }
+        if (!uploadedFileUrl) {
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Broadcast attachment upload failed. Broadcast aborted.", "error");
+            }
+            return;
+        }
+    }
+
+    const threadUpserts = [];
+    const messageInserts = [];
+    const batchStamp = Date.now();
+
     destinationAccountsArray.forEach((profileRecord, arrayIndex) => {
-        let uniqueTargetThreadNode = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes('admin') && c.dynamicParticipants.includes(profileRecord.uid));
-        
+        const targetUid = String(profileRecord.uid || profileRecord.id);
+
+        let uniqueTargetThreadNode = SYSTEM_DATABASE.chats.find(c =>
+            Array.isArray(c.dynamicParticipants) &&
+            c.dynamicParticipants.map(String).includes('admin') &&
+            c.dynamicParticipants.map(String).includes(targetUid)
+        );
+
         if (!uniqueTargetThreadNode) {
             uniqueTargetThreadNode = {
-                chatId: `chat_admin_${profileRecord.uid}`,
-                dynamicParticipants: ['admin', profileRecord.uid],
+                chatId: `chat_admin_${targetUid}`,
+                dynamicParticipants: ['admin', targetUid],
                 messageLog: []
             };
             SYSTEM_DATABASE.chats.push(uniqueTargetThreadNode);
         }
-        
-        const baseMessageData = {
-            mid: `m_bcast_${Date.now()}_${arrayIndex}`,
+
+        threadUpserts.push({
+            chat_id: uniqueTargetThreadNode.chatId,
+            participant_a: 'admin',
+            participant_b: targetUid,
+            participants: ['admin', targetUid],
+            created_at: nowIso,
+            updated_at: nowIso
+        });
+
+        const mid = `m_bcast_${batchStamp}_${arrayIndex}`;
+        const localMessageData = {
+            mid,
             senderUid: 'admin',
             text: textPayloadString,
-            timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+            createdAt: nowIso,
+            timestamp: formattedTimestamp
         };
-        if (filePackageConfigObject) {
-            baseMessageData.isFile = filePackageConfigObject.isFile;
-            baseMessageData.isImage = filePackageConfigObject.isImage;
-            baseMessageData.isVideo = filePackageConfigObject.isVideo;
-            baseMessageData.fileData = filePackageConfigObject.fileData;
+
+        if (isFile) {
+            localMessageData.isFile = true;
+            localMessageData.isImage = isImage;
+            localMessageData.isVideo = isVideo;
+            localMessageData.fileUrl = uploadedFileUrl;
+            localMessageData.fileData = uploadedFileUrl;
         }
-        
-        uniqueTargetThreadNode.messageLog.push(baseMessageData);
+
+        uniqueTargetThreadNode.messageLog.push(localMessageData);
+
+        messageInserts.push({
+            mid,
+            chat_id: uniqueTargetThreadNode.chatId,
+            sender_uid: 'admin',
+            text: textPayloadString,
+            is_file: isFile,
+            is_image: isImage,
+            is_video: isVideo,
+            file_url: uploadedFileUrl,
+            file_path: null,
+            deleted_by: [],
+            is_deleted_for_all: false,
+            created_at: nowIso,
+            display_timestamp: formattedTimestamp
+        });
     });
-    
-    showTopRightToast(`Broadcast routed successfully to all ${destinationAccountsArray.length} active ${targetGroupString} profile logs.`, "success");
-    renderUserConversationsLogRoster();
-    syncPlatformDatabaseStateToWebStorage();
+
+    if (db) {
+        const { error: threadErr } = await db
+            .from("chat_threads")
+            .upsert(threadUpserts, { onConflict: "chat_id" });
+
+        if (threadErr) {
+            console.error("Failed to sync broadcast threads to Supabase:", threadErr.message);
+        }
+
+        const { error: msgErr } = await db
+            .from("chat_messages")
+            .insert(messageInserts);
+
+        if (msgErr) {
+            console.error("Failed to insert broadcast messages into Supabase:", msgErr.message);
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Broadcast saved locally, but failed to sync to Supabase.", "error");
+            }
+        }
+    }
+
+    if (typeof showTopRightToast === "function") {
+        showTopRightToast(
+            `Broadcast routed successfully to all ${destinationAccountsArray.length} active ${targetGroupString} profile logs.`,
+            "success"
+        );
+    }
+
+    if (typeof renderUserConversationsLogRoster === "function") {
+        renderUserConversationsLogRoster();
+    }
+    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+        syncPlatformDatabaseStateToWebStorage();
+    }
 }
 
 function executeMessageTextCopyClipboard(messageIdentifierKey) {
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if (!operationalThreadRecordData) return;
-    
-    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(m => m.mid === messageIdentifierKey);
-    if (exactMessagePayloadMatch) {
-        navigator.clipboard.writeText(exactMessagePayloadMatch.text).catch(err => {
-            console.error("System Matrix Clipboard Exception Handling Log:", err);
-        });
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+
+    if (!currentUid || !targetUid || !messageIdentifierKey) return;
+
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c?.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) return;
+
+    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(
+        m => m && String(m.mid) === String(messageIdentifierKey)
+    );
+    if (!exactMessagePayloadMatch || exactMessagePayloadMatch.isDeletedForAll) return;
+
+    const textToCopy = String(exactMessagePayloadMatch.text ?? "");
+    if (!textToCopy) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Nothing to copy on this message.", "info");
+        }
+        return;
     }
 
-    showTopRightToast("Text Copied Successfully", "success");
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        console.error("Clipboard API is unavailable in this browser context.");
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Clipboard access is unavailable here.", "error");
+        }
+        return;
+    }
+
+    navigator.clipboard.writeText(textToCopy)
+        .then(() => {
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Text Copied Successfully", "success");
+            }
+        })
+        .catch(err => {
+            console.error("System Matrix Clipboard Exception Handling Log:", err);
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Failed to copy text to clipboard.", "error");
+            }
+        });
 }
 
 // --- FEATURE: SINGLE-USER PERSISTENT SELECTION PURGE ---
-function executeSelectedBubbleMessagePurge(messageIdentifierKey) {
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if (!operationalThreadRecordData) return;
-    
-    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(m => m.mid === messageIdentifierKey);
-    if (exactMessagePayloadMatch) {
-        if (!exactMessagePayloadMatch.deletedBy) {
-            exactMessagePayloadMatch.deletedBy = [];
-        }
-        if (!exactMessagePayloadMatch.deletedBy.includes(APP_STATE.currentUser.uid)) {
-            exactMessagePayloadMatch.deletedBy.push(APP_STATE.currentUser.uid);
-        }
-        syncPlatformDatabaseStateToWebStorage();
+async function executeSelectedBubbleMessagePurge(messageIdentifierKey) {
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid || !messageIdentifierKey) return;
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c?.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) return;
+
+    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(
+        m => m && String(m.mid) === String(messageIdentifierKey)
+    );
+    if (!exactMessagePayloadMatch) return;
+
+    const previousDeletedBy = Array.isArray(exactMessagePayloadMatch.deletedBy)
+        ? [...exactMessagePayloadMatch.deletedBy]
+        : [];
+
+    const nextDeletedBy = Array.from(new Set([...previousDeletedBy.map(String), currentUid]));
+    exactMessagePayloadMatch.deletedBy = nextDeletedBy;
+
+    // 1. Update local UI immediately
+    if (typeof renderUserConversationsLogRoster === "function") {
         renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
         refreshMessengerActiveStreamBubblesDisplayList();
+    }
+
+    // 2. Persist deleted_by to Supabase chat_messages
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        return;
+    }
+
+    const { error: updateErr } = await db
+        .from("chat_messages")
+        .update({ deleted_by: nextDeletedBy })
+        .eq("mid", String(exactMessagePayloadMatch.mid));
+
+    if (updateErr) {
+        console.error("Failed to persist message deletion to Supabase:", updateErr.message);
+        exactMessagePayloadMatch.deletedBy = previousDeletedBy;
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Could not save deletion to server. Please try again.", "error");
+        }
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        return;
+    }
+
+    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+        syncPlatformDatabaseStateToWebStorage();
     }
 }
 
 // --- FEATURE: DELETE FOR ALL MUTATION ROUTINE ---
-function executeSelectedBubbleMessagePurgeForAll(messageIdentifierKey) {
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if (!operationalThreadRecordData) return;
-    
-    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(m => m.mid === messageIdentifierKey);
-    if (exactMessagePayloadMatch) {
-        // Replace base data parameters context while maintaining indices tracking nodes
-        exactMessagePayloadMatch.text = "This message was deleted";
-        exactMessagePayloadMatch.isDeletedForAll = true;
-        
-        // Clean attachment structures to safely bypass content layout rendering engines
-        delete exactMessagePayloadMatch.isFile;
-        delete exactMessagePayloadMatch.isImage;
-        delete exactMessagePayloadMatch.isVideo;
-        delete exactMessagePayloadMatch.fileData;
-        
-        syncPlatformDatabaseStateToWebStorage();
+async function executeSelectedBubbleMessagePurgeForAll(messageIdentifierKey) {
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid || !messageIdentifierKey) return;
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c?.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) return;
+
+    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(
+        m => m && String(m.mid) === String(messageIdentifierKey)
+    );
+    if (!exactMessagePayloadMatch) return;
+
+    // Only the sender should be able to purge for all
+    if (String(exactMessagePayloadMatch.senderUid) !== currentUid) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("You can only delete your own messages for everyone.", "info");
+        }
+        return;
+    }
+
+    const previousSnapshot = { ...exactMessagePayloadMatch };
+    const storageFilePath = exactMessagePayloadMatch.filePath || exactMessagePayloadMatch.file_path || null;
+
+    // 1. Optimistically update local message state while keeping the log entry/index intact
+    exactMessagePayloadMatch.text = "This message was deleted";
+    exactMessagePayloadMatch.isDeletedForAll = true;
+    delete exactMessagePayloadMatch.isFile;
+    delete exactMessagePayloadMatch.isImage;
+    delete exactMessagePayloadMatch.isVideo;
+    delete exactMessagePayloadMatch.fileData;
+    delete exactMessagePayloadMatch.fileUrl;
+    delete exactMessagePayloadMatch.filePath;
+    delete exactMessagePayloadMatch.file_url;
+    delete exactMessagePayloadMatch.file_path;
+
+    if (typeof renderUserConversationsLogRoster === "function") {
         renderUserConversationsLogRoster();
+    }
+    if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
         refreshMessengerActiveStreamBubblesDisplayList();
+    }
+
+    // 2. Persist "delete for all" mutation to Supabase
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+            syncPlatformDatabaseStateToWebStorage();
+        }
+        return;
+    }
+
+    const { error: updateErr } = await db
+        .from("chat_messages")
+        .update({
+            text: "This message was deleted",
+            is_deleted_for_all: true,
+            is_file: false,
+            is_image: false,
+            is_video: false,
+            file_url: null,
+            file_path: null
+        })
+        .eq("mid", String(exactMessagePayloadMatch.mid));
+
+    if (updateErr) {
+        console.error("Failed to sync Delete for All to Supabase:", updateErr.message);
+        Object.assign(exactMessagePayloadMatch, previousSnapshot);
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Could not delete message for everyone. Please try again.", "error");
+        }
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        return;
+    }
+
+    // 3. Optionally remove the attachment object from Supabase Storage
+    if (storageFilePath && db.storage) {
+        const { error: storageErr } = await db.storage
+            .from("chat-attachments")
+            .remove([storageFilePath]);
+        if (storageErr) {
+            console.warn("Message deleted for all, but failed to remove attachment file:", storageErr.message);
+        }
+    }
+
+    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+        syncPlatformDatabaseStateToWebStorage();
     }
 }
 
-function executeMessageFileDownloadTracker(messageIdentifierKey) {
-    const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash));
-    if (!operationalThreadRecordData) return;
-    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(m => m.mid === messageIdentifierKey);
-    if (exactMessagePayloadMatch && exactMessagePayloadMatch.isFile && exactMessagePayloadMatch.fileData) {
+async function executeMessageFileDownloadTracker(messageIdentifierKey) {
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid || !messageIdentifierKey) return;
+
+    const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const operationalThreadRecordData = chatsList.find(c =>
+        Array.isArray(c?.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) return;
+
+    const exactMessagePayloadMatch = operationalThreadRecordData.messageLog.find(
+        m => m && String(m.mid) === String(messageIdentifierKey)
+    );
+    if (
+        !exactMessagePayloadMatch ||
+        exactMessagePayloadMatch.isDeletedForAll ||
+        exactMessagePayloadMatch.status === "failed" ||
+        !exactMessagePayloadMatch.isFile
+    ) {
+        return;
+    }
+
+    const sourceUrl = exactMessagePayloadMatch.fileUrl || exactMessagePayloadMatch.fileData || "";
+    if (!sourceUrl) {
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Attachment file URL is unavailable.", "error");
+        }
+        return;
+    }
+
+    const fileName = exactMessagePayloadMatch.text || "downloaded_file";
+    let hrefToUse = sourceUrl;
+    let revokeAfterClick = false;
+
+    try {
+        if (/^https?:\/\//i.test(sourceUrl)) {
+            const response = await fetch(sourceUrl);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const blob = await response.blob();
+            hrefToUse = URL.createObjectURL(blob);
+            revokeAfterClick = true;
+        }
+
         const structuralAnchorDownloadElement = document.createElement("a");
-        structuralAnchorDownloadElement.href = exactMessagePayloadMatch.fileData;
-        structuralAnchorDownloadElement.download = exactMessagePayloadMatch.text;
+        structuralAnchorDownloadElement.href = hrefToUse;
+        structuralAnchorDownloadElement.download = fileName;
+        structuralAnchorDownloadElement.rel = "noopener noreferrer";
         document.body.appendChild(structuralAnchorDownloadElement);
         structuralAnchorDownloadElement.click();
         document.body.removeChild(structuralAnchorDownloadElement);
+
+        if (revokeAfterClick) {
+            setTimeout(() => URL.revokeObjectURL(hrefToUse), 1000);
+        }
+    } catch (err) {
+        console.error("Failed to download attachment:", err);
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Could not download file. Opening in a new tab instead.", "info");
+        }
+        window.open(sourceUrl, "_blank", "noopener,noreferrer");
     }
 }
 
 function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
-    const counterpartyAccountProfile = SYSTEM_DATABASE.users.find(u => u.uid === APP_STATE.activeChatTargetUserHash);
-    if(counterpartyAccountProfile && APP_STATE.activeChatTargetUserHash !== 'admin') {
-        const totalOutboundLinesCount = operationalThreadRecordData.messageLog.filter(m => m.senderUid === APP_STATE.currentUser.uid).length;
-        if(totalOutboundLinesCount === 1) {
-            setTimeout(() => {
-                operationalThreadRecordData.messageLog.push({
-                    mid: "m_auto_" + Date.now(),
-                    senderUid: counterpartyAccountProfile.uid,
-                    text: `[Automated Assistant System Broadcast Response Mapping Engine Log]: Thank you for reaching out to ${counterpartyAccountProfile.businessName ||counterpartyAccountProfile.identityName }. Your commercial request lines have been safely indexed. We will get back to you soon.`,
-                    timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
-                });
- 
+    if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) {
+        return;
+    }
+
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid || targetUid === "admin") {
+        return;
+    }
+
+    const usersList = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+    const counterpartyAccountProfile = usersList.find(
+        u => u && String(u.uid || u.id) === targetUid
+    );
+    if (!counterpartyAccountProfile) {
+        return;
+    }
+
+    const { enabled, message } = getUserAutoReplyConfig(counterpartyAccountProfile);
+    if (!enabled) {
+        return;
+    }
+
+    const totalOutboundLinesCount = operationalThreadRecordData.messageLog.filter(
+        m => m && String(m.senderUid) === currentUid
+    ).length;
+
+    const alreadySentAutoReply = operationalThreadRecordData.messageLog.some(
+        m => m && String(m.mid || "").startsWith("m_auto_") && String(m.senderUid) === targetUid
+    );
+
+    if (totalOutboundLinesCount === 1 && !alreadySentAutoReply) {
+        const displayRecipient =
+            counterpartyAccountProfile.businessName ||
+            counterpartyAccountProfile.business_name ||
+            counterpartyAccountProfile.identityName ||
+            counterpartyAccountProfile.identity_name ||
+            "this account";
+
+        const personalizedText = message
+            .replace(/\{name\}/gi, counterpartyAccountProfile.identityName || counterpartyAccountProfile.identity_name || displayRecipient)
+            .replace(/\{business\}/gi, displayRecipient);
+
+        setTimeout(async () => {
+            const nowIso = new Date().toISOString();
+            const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+                day: "2-digit",
+                month: "2-digit",
+                year: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit"
+            });
+
+            const autoReplyMsg = {
+                mid: "m_auto_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+                senderUid: targetUid,
+                text: personalizedText,
+                createdAt: nowIso,
+                timestamp: formattedTimestamp
+            };
+
+            operationalThreadRecordData.messageLog.push(autoReplyMsg);
+
+            const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+            if (db && operationalThreadRecordData.chatId) {
+                const { error } = await db
+                    .from("chat_messages")
+                    .insert([{
+                        mid: autoReplyMsg.mid,
+                        chat_id: operationalThreadRecordData.chatId,
+                        sender_uid: targetUid,
+                        text: autoReplyMsg.text,
+                        is_file: false,
+                        is_image: false,
+                        is_video: false,
+                        file_url: null,
+                        file_path: null,
+                        deleted_by: [],
+                        is_deleted_for_all: false,
+                        created_at: nowIso,
+                        display_timestamp: formattedTimestamp
+                    }]);
+
+                if (error) {
+                    console.warn("Could not persist auto-reply to Supabase chat_messages:", error.message);
+                }
+            }
+
+            if (typeof renderUserConversationsLogRoster === "function") {
                 renderUserConversationsLogRoster();
+            }
+            if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
                 refreshMessengerActiveStreamBubblesDisplayList();
+            }
+            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
                 syncPlatformDatabaseStateToWebStorage();
-            }, 1500);
-        }
+            }
+        }, 1500);
     }
 }
 
 // --- FEATURE: CLEAR CHAT UNILATERAL RETENTION LOGIC ---
-// --- FEATURE: CLEAR CHAT UNILATERAL RETENTION LOGIC ---
 function executeWipeEntireDialogueLogsHistoryContextChain() {
-    displayConfirmationModalOverlayAction("Are you sure you want to clear this chat?", () => {
-        if (!APP_STATE.currentUser || !APP_STATE.activeChatTargetUserHash) return;
+    displayConfirmationModalOverlayAction("Are you sure you want to clear this chat?", async () => {
+        const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+        const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+        if (!currentUid || !targetUid) return;
 
-        const operationalThreadRecordData = SYSTEM_DATABASE.chats.find(c => 
-            c.dynamicParticipants.includes(APP_STATE.currentUser.uid) && 
-            c.dynamicParticipants.includes(APP_STATE.activeChatTargetUserHash)
+        const chatsList = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+        const operationalThreadRecordData = chatsList.find(c =>
+            Array.isArray(c?.dynamicParticipants) &&
+            c.dynamicParticipants.map(String).includes(currentUid) &&
+            c.dynamicParticipants.map(String).includes(targetUid)
         );
 
-        if (operationalThreadRecordData && operationalThreadRecordData.messageLog) {
-            // Append the clearing user ID to every current message in the log so they disappear for you
+        if (!operationalThreadRecordData || !Array.isArray(operationalThreadRecordData.messageLog)) {
+            return;
+        }
+
+        const previousDeletedByMap = new Map();
+        const changedMessageIds = [];
+
+        operationalThreadRecordData.messageLog.forEach(msg => {
+            if (!msg || !msg.mid) return;
+            const currentDeletedBy = Array.isArray(msg.deletedBy)
+                ? msg.deletedBy.map(String)
+                : [];
+            previousDeletedByMap.set(String(msg.mid), [...currentDeletedBy]);
+
+            if (!currentDeletedBy.includes(currentUid)) {
+                msg.deletedBy = Array.from(new Set([...currentDeletedBy, currentUid]));
+                changedMessageIds.push(String(msg.mid));
+            }
+        });
+
+        // Optimistically update UI immediately
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+
+        if (changedMessageIds.length === 0) {
+            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+                syncPlatformDatabaseStateToWebStorage();
+            }
+            return;
+        }
+
+        const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+        if (!db) {
+            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+                syncPlatformDatabaseStateToWebStorage();
+            }
+            return;
+        }
+
+        // Persist per-message deleted_by arrays in Supabase
+        const updateResults = await Promise.all(
+            changedMessageIds.map(mid => {
+                const msgObj = operationalThreadRecordData.messageLog.find(m => String(m.mid) === mid);
+                return db
+                    .from("chat_messages")
+                    .update({ deleted_by: msgObj ? msgObj.deletedBy : [currentUid] })
+                    .eq("mid", mid);
+            })
+        );
+
+        const failedUpdate = updateResults.find(res => res && res.error);
+        if (failedUpdate) {
+            console.error("Failed to persist chat clear to Supabase:", failedUpdate.error.message);
+
+            // Roll back local deletedBy changes on failure
             operationalThreadRecordData.messageLog.forEach(msg => {
-                if (!msg.deletedBy) {
-                    msg.deletedBy = [];
-                }
-                if (!msg.deletedBy.includes(APP_STATE.currentUser.uid)) {
-                    msg.deletedBy.push(APP_STATE.currentUser.uid);
+                if (msg && previousDeletedByMap.has(String(msg.mid))) {
+                    msg.deletedBy = previousDeletedByMap.get(String(msg.mid));
                 }
             });
-            
-            // Sync up, re-render, and flush down to standard engine storage views
+
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast("Could not clear chat on server. Please try again.", "error");
+            }
+            if (typeof renderUserConversationsLogRoster === "function") {
+                renderUserConversationsLogRoster();
+            }
+            if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+                refreshMessengerActiveStreamBubblesDisplayList();
+            }
+            return;
+        }
+
+        if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
             syncPlatformDatabaseStateToWebStorage();
-            renderUserConversationsLogRoster();
-            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+        if (typeof showTopRightToast === "function") {
+            showTopRightToast("Chat cleared.", "success");
         }
     });
 }
@@ -3715,17 +4949,34 @@ function clearAiChatHistory() {
 /**
  * Profile Settings, Dynamic User Info Data Mutation & Feedback Subsystem Controllers Modules
  */
-function switchSettingsSection(selectedSectionTabIdKey) {
+function switchSettingsSection(selectedSectionTabIdKey, triggerEvent = window.event) {
     document.querySelectorAll(".settings-tab-btn").forEach(btn => btn.classList.remove("active"));
     document.querySelectorAll(".settings-sub-panel").forEach(panel => panel.classList.add("hidden-node"));
-    
-    // Activate target parameters arrays tracking nodes loops elements
-    event.currentTarget.classList.add("active");
-    document.getElementById(`settings-node-${selectedSectionTabIdKey}`).classList.remove("hidden-node");
-    if (selectedSectionTabIdKey === 'my-products') {
+
+    // Activate matching tab button (supports event call or programmatic call by key)
+    const activeTabBtn =
+        triggerEvent?.currentTarget ||
+        document.querySelector(`.settings-tab-btn[data-section="${selectedSectionTabIdKey}"]`) ||
+        document.querySelector(`.settings-tab-btn[onclick*="'${selectedSectionTabIdKey}'"]`);
+    if (activeTabBtn) {
+        activeTabBtn.classList.add("active");
+    }
+
+    const targetPanel = document.getElementById(`settings-node-${selectedSectionTabIdKey}`);
+    if (targetPanel) {
+        targetPanel.classList.remove("hidden-node");
+    }
+
+    if (selectedSectionTabIdKey === "my-products") {
         // Safe execution guard wrapper
-        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === 'function') {
+        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
             renderAccountInventoryLedgerManagementDashboardGrid();
+        }
+    }
+
+    if (selectedSectionTabIdKey === "chat-settings") {
+        if (typeof hydrateChatSettingsFormFromCurrentUser === "function") {
+            hydrateChatSettingsFormFromCurrentUser();
         }
     }
 }
@@ -6519,48 +7770,92 @@ function executeBusinessUpgradePaystackIframePopRuntime() {
 /**
  * Step 5: Post-Payment Business Account Transition and Admin Notification
  */
-function processBusinessUpgradePaymentSuccess() {
+/**
+ * Step 5: Post-Payment Business Account Transition and Admin Notification
+ */
+async function processBusinessUpgradePaymentSuccess() {
     const userUid = APP_STATE.currentUser.uid || APP_STATE.currentUser.id;
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
 
-    // 1. Update matching user record in SYSTEM_DATABASE.users
+    if (!db) {
+        showTopRightToast("Supabase client is not ready yet.", "error");
+        return;
+    }
+
+    const updatedBusinessName =
+        APP_STATE.currentUser.businessName ||
+        APP_STATE.currentUser.identityName ||
+        APP_STATE.currentUser.username ||
+        "Corporate Entity";
+
+    const updatedBusinessInfo =
+        APP_STATE.currentUser.businessInfo &&
+        APP_STATE.currentUser.businessInfo !== "No descriptions detailed yet."
+            ? APP_STATE.currentUser.businessInfo
+            : "Commercial business distribution account profile workspace.";
+
+    // 1. Save updated account_type, business_name, and business_info to Supabase 'users' table
+    const { data: updatedUserRow, error: updateError } = await db
+        .from("users")
+        .update({
+            account_type: "business",
+            business_name: updatedBusinessName,
+            business_info: updatedBusinessInfo
+        })
+        .eq("uid", userUid)
+        .select()
+        .single();
+
+    if (updateError) {
+        console.error("Failed to update business account details in Supabase:", updateError.message);
+        showTopRightToast("Payment received, but failed to save upgrade to database: " + updateError.message, "error");
+        return;
+    }
+
+    // 2. Synchronize matching user record in SYSTEM_DATABASE.users
     const targetUserRecord = SYSTEM_DATABASE.users.find(u => u.uid === userUid || u.id === userUid);
     if (targetUserRecord) {
-        targetUserRecord.accountType = 'business';
-        targetUserRecord.type = 'business';
-
-        if (!targetUserRecord.businessName) {
-            targetUserRecord.businessName = targetUserRecord.identityName || targetUserRecord.username || "Corporate Entity";
-        }
-        if (!targetUserRecord.businessInfo) {
-            targetUserRecord.businessInfo = "Commercial business distribution account profile workspace.";
-        }
+        targetUserRecord.accountType = updatedUserRow.account_type;
+        targetUserRecord.account_type = updatedUserRow.account_type;
+        targetUserRecord.type = updatedUserRow.account_type;
+        targetUserRecord.businessName = updatedUserRow.business_name;
+        targetUserRecord.business_name = updatedUserRow.business_name;
+        targetUserRecord.businessInfo = updatedUserRow.business_info;
+        targetUserRecord.business_info = updatedUserRow.business_info;
     }
 
-    // 2. Synchronize current active runtime state
-    APP_STATE.currentUser.accountType = 'business';
-    APP_STATE.currentUser.type = 'business';
-    if (!APP_STATE.currentUser.businessName) {
-        APP_STATE.currentUser.businessName = APP_STATE.currentUser.identityName || APP_STATE.currentUser.username || "Corporate Entity";
-    }
-    if (!APP_STATE.currentUser.businessInfo) {
-        APP_STATE.currentUser.businessInfo = "Commercial business distribution account profile workspace.";
-    }
+    // 3. Synchronize current active runtime state
+    APP_STATE.currentUser.accountType = updatedUserRow.account_type;
+    APP_STATE.currentUser.account_type = updatedUserRow.account_type;
+    APP_STATE.currentUser.type = updatedUserRow.account_type;
+    APP_STATE.currentUser.businessName = updatedUserRow.business_name;
+    APP_STATE.currentUser.business_name = updatedUserRow.business_name;
+    APP_STATE.currentUser.businessInfo = updatedUserRow.business_info;
+    APP_STATE.currentUser.business_info = updatedUserRow.business_info;
 
-    // 3. Automated Message sent by Fort Mart Admin to User
+    // 4. Automated Message saved to SYSTEM_DATABASE.chats
     const adminMessageText = "Congratulations! Your account has been successfully upgraded to a Business Account. You now have full access to business features on Fort Mart.";
     const targetChatId = "chat_admin_" + userUid;
+    const formattedTimestamp = new Date().toLocaleTimeString([], {
+        day: "2-digit",
+        month: "2-digit",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
 
-    let adminChatThread = SYSTEM_DATABASE.chats.find(c => c.chatId === targetChatId);
+    let adminChatThread = SYSTEM_DATABASE.chats.find(
+        c => c.chatId === targetChatId || (c.dynamicParticipants.includes("admin") && c.dynamicParticipants.includes(userUid))
+    );
 
     if (adminChatThread) {
         adminChatThread.messageLog.push({
             mid: "msg_" + Date.now(),
             senderUid: "admin",
             text: adminMessageText,
-            timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+            timestamp: formattedTimestamp
         });
     } else {
-        // Create chat thread if non-existent
         adminChatThread = {
             chatId: targetChatId,
             dynamicParticipants: ["admin", userUid],
@@ -6569,23 +7864,29 @@ function processBusinessUpgradePaymentSuccess() {
                     mid: "msg_" + Date.now(),
                     senderUid: "admin",
                     text: adminMessageText,
-                    timestamp: new Date().toLocaleTimeString([], { day: '2-digit',  month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+                    timestamp: formattedTimestamp
                 }
             ]
         };
         SYSTEM_DATABASE.chats.push(adminChatThread);
     }
 
-    // 4. Commit and sync modifications to local web storage
+    // 5. Commit local sync marker & refresh UI views
     if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
         syncPlatformDatabaseStateToWebStorage();
-    } else if (typeof commitDatabasesStateToLocalStorage === "function") {
-        commitDatabasesStateToLocalStorage();
     }
 
     showTopRightToast("Payment successful! Your account has been upgraded to a Business Account.", "success");
 
-    // Refresh UI/view rendering if applicable
+    if (typeof initializeProfileDetailsAccountManagementFieldsValues === "function") {
+        initializeProfileDetailsAccountManagementFieldsValues();
+    }
+    if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
+        renderAccountInventoryLedgerManagementDashboardGrid();
+    }
+    if (typeof renderUserConversationsLogRoster === "function") {
+        renderUserConversationsLogRoster();
+    }
     if (typeof renderMarketplaceProductsDisplayLoop === "function") {
         renderMarketplaceProductsDisplayLoop();
     }
@@ -6858,3 +8159,120 @@ function handleInitialUrlRouting() {
 
 // Attach listener
 window.addEventListener('DOMContentLoaded', handleInitialUrlRouting);
+
+const DEFAULT_AUTO_REPLY_MESSAGE =
+    "Thank you for contacting us. We will evaluate your query and message you shortly.";
+
+function getUserAutoReplyConfig(userRecord) {
+    if (!userRecord) {
+        return {
+            enabled: false,
+            message: DEFAULT_AUTO_REPLY_MESSAGE
+        };
+    }
+
+    const enabled = Boolean(
+        userRecord.autoReplyEnabled !== undefined
+            ? userRecord.autoReplyEnabled
+            : userRecord.auto_reply_enabled
+    );
+
+    const rawMessage =
+        userRecord.autoReplyMessageText !== undefined
+            ? userRecord.autoReplyMessageText
+            : userRecord.auto_reply_message_text;
+
+    const message =
+        typeof rawMessage === "string" && rawMessage.trim().length > 0
+            ? rawMessage.trim()
+            : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    return { enabled, message };
+}
+
+function toggleAutoReplyTextInputNode(isEnabled) {
+    const inputNode = document.getElementById("autoreply-text-input-node");
+    if (inputNode) {
+        if (isEnabled) {
+            inputNode.classList.remove("hidden-node");
+        } else {
+            inputNode.classList.add("hidden-node");
+        }
+    }
+    updateChatConfigurationState();
+}
+
+async function updateChatConfigurationState() {
+    const notifCheckbox = document.getElementById("chk-cfg-notifications");
+    const autoReplyCheckbox = document.getElementById("chk-cfg-autoreply");
+    const autoReplyTextarea = document.getElementById("txt-cfg-autoreply-message");
+    const autoDownloadCheckbox = document.getElementById("chk-cfg-autodownload");
+
+    const autoReplyEnabled = autoReplyCheckbox ? Boolean(autoReplyCheckbox.checked) : false;
+    const rawText = autoReplyTextarea ? autoReplyTextarea.value : "";
+    const autoReplyMessageText = rawText.trim().length > 0 ? rawText : DEFAULT_AUTO_REPLY_MESSAGE;
+
+    if (typeof APP_STATE !== "undefined") {
+        APP_STATE.chatConfiguration = {
+            ...(APP_STATE.chatConfiguration || {}),
+            notificationsEnabled: notifCheckbox ? Boolean(notifCheckbox.checked) : true,
+            autoReplyEnabled,
+            autoReplyMessageText,
+            autoDownloadEnabled: autoDownloadCheckbox ? Boolean(autoDownloadCheckbox.checked) : false
+        };
+
+        if (APP_STATE.currentUser) {
+            APP_STATE.currentUser.autoReplyEnabled = autoReplyEnabled;
+            APP_STATE.currentUser.auto_reply_enabled = autoReplyEnabled;
+            APP_STATE.currentUser.autoReplyMessageText = autoReplyMessageText;
+            APP_STATE.currentUser.auto_reply_message_text = autoReplyMessageText;
+
+            const currentUid = String(APP_STATE.currentUser.uid || APP_STATE.currentUser.id || "");
+            const usersList = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+            const dbUser = usersList.find(u => u && String(u.uid || u.id) === currentUid);
+            if (dbUser) {
+                dbUser.autoReplyEnabled = autoReplyEnabled;
+                dbUser.auto_reply_enabled = autoReplyEnabled;
+                dbUser.autoReplyMessageText = autoReplyMessageText;
+                dbUser.auto_reply_message_text = autoReplyMessageText;
+            }
+
+            const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+            if (db && currentUid) {
+                const { error } = await db
+                    .from("users")
+                    .update({
+                        auto_reply_enabled: autoReplyEnabled,
+                        auto_reply_message_text: autoReplyMessageText
+                    })
+                    .eq("uid", currentUid);
+
+                if (error) {
+                    console.warn("Could not sync auto-reply settings to Supabase users table:", error.message);
+                }
+            }
+        }
+    }
+
+    if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+        syncPlatformDatabaseStateToWebStorage();
+    }
+}
+
+function hydrateChatSettingsFormFromCurrentUser() {
+    const autoReplyCheckbox = document.getElementById("chk-cfg-autoreply");
+    const autoReplyTextarea = document.getElementById("txt-cfg-autoreply-message");
+    const inputNode = document.getElementById("autoreply-text-input-node");
+
+    const cfg = getUserAutoReplyConfig(APP_STATE?.currentUser);
+
+    if (autoReplyCheckbox) {
+        autoReplyCheckbox.checked = cfg.enabled;
+    }
+    if (autoReplyTextarea) {
+        autoReplyTextarea.value = cfg.message;
+    }
+    if (inputNode) {
+        inputNode.classList.toggle("hidden-node", !cfg.enabled);
+    }
+}
