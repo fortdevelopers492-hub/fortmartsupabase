@@ -302,8 +302,8 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="detail-row-item-second border-top-divider btn-group" style="margin-top: 20px; padding-top: 16px; justify-content: space-between;">
-                                            <button class="btn-gray" onclick="openProfileEditWizard('password')">🔒 Change Password</button>
+                                        <div class="detail-row-item-second border-top-divider btn-group mobile-stack-actions" style="margin-top: 20px; padding-top: 16px; justify-content: space-between;">
+                                            <button class="btn-gray" onclick="openProfileEditWizard('secretKey')">🔒 Change Password</button>
                                             <button onclick="openLogoutConfirmationModal()" class="btn-danger">Logout</button>
                                         </div>
                                     </div>
@@ -503,8 +503,18 @@
                 </section>
 
                 <section id="page-admin-dashboard" class="view-page hidden-view">
-                    <h2>System Administration Analytical Metric Dashboard Control Matrix</h2>
-                    
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                        <h2>System Administration Analytical Metric Dashboard Control Matrix</h2>
+                        <div>
+                            <label for="admin-analytics-timeframe" style="font-size:0.85rem; font-weight:700; margin-right:6px;">Timeframe:</label>
+                            <select id="admin-analytics-timeframe" class="form-field-control" style="width:auto; display:inline-block;" onchange="recalculateSystemAnalyticalMetricsSummary(this.value)">
+                                <option value="All" selected>All</option>
+                                <option value="Today">Today</option>
+                                <option value="Yesterday">Yesterday</option>
+                            </select>
+                        </div>
+                    </div>
+
                     <div class="metrics-statistical-summary-grid margin-top-md">
                         <div class="metric-card-box rounded-rect">
                             <h4>Total Registered Members Registry</h4>
@@ -515,11 +525,23 @@
                             <p class="metric-numeric-callout" id="lbl-metric-total-products-count">0 Products</p>
                         </div>
                         <div class="metric-card-box rounded-rect">
+                            <h4>Engagement &amp; Activity Summary</h4>
+                            <p class="metric-numeric-callout" id="lbl-metric-hours" style="font-size:1rem;">Loading...</p>
+                        </div>
+                        <div class="metric-card-box rounded-rect">
+                            <h4>Top Performing Product</h4>
+                            <p class="metric-numeric-callout" id="lbl-metric-top-product" style="font-size:1rem;">Loading...</p>
+                        </div>
+                        <div class="metric-card-box rounded-rect">
+                            <h4>Top Active Seller</h4>
+                            <p class="metric-numeric-callout" id="lbl-metric-top-user" style="font-size:1rem;">Loading...</p>
+                        </div>
+                        <div class="metric-card-box rounded-rect">
                             <h4>Authorized Account Manager Tier Token</h4>
                             <p class="metric-numeric-callout" style="font-size:1.1rem; color:var(--fort-blue-light);">Fort Mart Account Manager</p>
                         </div>
                     </div>
-                    
+
                     <div class="settings-section-container rounded-rect margin-top-lg" style="background:#fff;">
                         <h3>Core Client Profiles Registry Log Control</h3>
                         <div class="margin-top-sm" style="display:flex; gap:10px;">
@@ -529,13 +551,9 @@
                             <!-- Dynamic Users Roster Rendered Here -->
                         </div>
                     </div>
-    
-                </section>
-
+                </section>                    
+                    
             </main>
-
-            <!-- Sticky Footer Ad Container (Remaining 10% height) -->
-            <div id="footer-ad-container" class="footer-ad-bar"></div>
         </div>
 
     </div>

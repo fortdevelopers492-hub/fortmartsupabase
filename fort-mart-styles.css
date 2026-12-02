@@ -171,7 +171,7 @@ body {
 
 /* Core Layout Routing Multi Viewports Surface Surface Nodes */
 .content-view-port { flex: 1; padding: 24px; height: 100%; background-color: var(--fort-gray-bg); position: relative; }
-.view-page { display: flex; flex-direction: column; height: 90%; width: 100%; }
+.view-page { display: flex; flex-direction: column; height: 100%; width: 100%; }
 
 /* Category Ribbon Sub System Wrapper Control Layout Elements */
 .categories-bar-wrapper { margin-bottom: 20px; background-color: var(--fort-white-pure); padding: 12px; border-radius: 8px; border: 1px solid var(--fort-gray-border); }
@@ -2046,4 +2046,154 @@ body {
 .autoreply-action-btn {
     padding: 8px 16px;
     font-size: 0.82rem;
+}
+
+/* Chat Header Three-Dot Menu & Responsive Controls */
+.chat-three-dot-btn {
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #ffffff;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    font-size: 1.2rem;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.2s ease;
+}
+
+.chat-three-dot-btn:hover {
+    background: rgba(255, 255, 255, 0.28);
+}
+
+.chat-options-dropdown {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 155px;
+    background-color: var(--fort-white-pure);
+    border: 1px solid var(--fort-gray-border);
+    border-radius: 8px;
+    box-shadow: 0 8px 20px rgba(10, 25, 47, 0.16);
+    z-index: 250;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.chat-dropdown-item {
+    width: 100%;
+    padding: 10px 14px;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #edf2f7;
+    text-align: left;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--fort-blue-dark);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    transition: background 0.15s ease;
+}
+
+.chat-dropdown-item:last-child {
+    border-bottom: none;
+}
+
+.chat-dropdown-item:hover {
+    background-color: var(--fort-blue-mint);
+    color: var(--fort-blue-solid);
+}
+
+.chat-dropdown-item.danger-item {
+    color: var(--fort-danger-red);
+}
+
+.chat-dropdown-item.danger-item:hover {
+    background-color: var(--fort-danger-bg);
+    color: #c53030;
+}
+
+/* Desktop Default: Show standalone Clear Chat button, hide Clear Chat inside dropdown */
+.desktop-only-clear-chat-btn {
+    display: inline-flex;
+}
+
+.mobile-only-clear-chat-item {
+    display: none;
+}
+
+/* Mobile Breakpoint: Hide standalone Clear Chat button, show Clear Chat inside dropdown */
+@media (max-width: 768px) {
+    .desktop-only-clear-chat-btn {
+        display: none !important;
+    }
+
+    .mobile-only-clear-chat-item {
+        display: flex !important;
+    }
+}
+
+@media (max-width: 768px) {
+    .detail-row-item-second.mobile-stack-actions {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: stretch !important;
+        justify-content: flex-start !important;
+        gap: 10px !important;
+        width: 100% !important;
+    }
+
+    .detail-row-item-second.mobile-stack-actions > button {
+        width: 100% !important;
+        margin: 0 !important;
+        justify-content: center;
+    }
+}
+
+.msg-status-indicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 4px;
+    line-height: 1;
+    vertical-align: middle;
+}
+
+/* Sent: One Tick */
+.msg-status-sent {
+    color: #64748b;
+    font-size: 0.78rem;
+    font-weight: 700;
+}
+
+/* Seen: Mini Recipient Avatar */
+.msg-status-seen-avatar {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 1px solid var(--fort-blue-solid, #0066ff);
+    display: inline-block;
+}
+
+/* Failed: Exclamation Mark in Circle */
+.msg-status-failed-badge {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background-color: var(--fort-danger-red, #e53e3e);
+    color: #ffffff;
+    font-size: 0.68rem;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
 }

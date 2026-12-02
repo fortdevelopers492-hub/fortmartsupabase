@@ -481,7 +481,9 @@ async function hydrateChatsFromSupabase() {
                     fileUrl: m.file_url || "",
                     filePath: m.file_path || "",
                     deletedBy: Array.isArray(m.deleted_by) ? m.deleted_by.map(String) : [],
-                    isDeletedForAll: Boolean(m.is_deleted_for_all)
+                    isDeletedForAll: Boolean(m.is_deleted_for_all),
+                    seenBy: Array.isArray(m.seen_by) ? m.seen_by.map(String) : [],
+                    seenAt: m.seen_at || null
                 }));
 
             return {
@@ -502,6 +504,65 @@ async function hydrateChatsFromSupabase() {
     }
 }
  
+function mapRealtimeMessageRow(row) {
+    return {
+        mid: String(row.mid ?? row.id),
+        senderUid: String(row.sender_uid ?? row.senderId ?? ""),
+        text: row.text ?? row.body ?? "",
+        createdAt: row.created_at,
+        timestamp: row.display_timestamp || "",
+        isFile: Boolean(row.is_file),
+        isImage: Boolean(row.is_image),
+        isVideo: Boolean(row.is_video),
+        fileUrl: row.file_url || "",
+        filePath: row.file_path || "",
+        deletedBy: Array.isArray(row.deleted_by) ? row.deleted_by.map(String) : [],
+        isDeletedForAll: Boolean(row.is_deleted_for_all),
+        seenBy: Array.isArray(row.seen_by) ? row.seen_by.map(String) : [],
+        seenAt: row.seen_at || null
+    };
+}
+
+async function handleRealtimeMessageUpdate(row) {
+    if (!row || !row.chat_id) return;
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    if (!currentUid) return;
+
+    let thread = (SYSTEM_DATABASE.chats || []).find(
+        c => String(c.chatId) === String(row.chat_id)
+    );
+
+    if (!thread) {
+        await hydrateChatsFromSupabase();
+        thread = (SYSTEM_DATABASE.chats || []).find(
+            c => String(c.chatId) === String(row.chat_id)
+        );
+        if (!thread) return;
+    }
+
+    const mapped = mapRealtimeMessageRow(row);
+    const idx = thread.messageLog.findIndex(m => String(m.mid) === mapped.mid);
+    if (idx !== -1) {
+        thread.messageLog[idx] = { ...thread.messageLog[idx], ...mapped };
+    } else {
+        thread.messageLog.push(mapped);
+    }
+
+    // If we are currently viewing this thread and didn't send this message, mark it seen
+    if (mapped.senderUid !== currentUid) {
+        await syncSeenStatusForActiveThread(thread);
+    }
+
+    if (APP_STATE.activeViewPage === "messages") {
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+    }
+}
+
 function subscribeToRealtimeChats() {
     const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
     if (!db || typeof db.channel !== "function") return;
@@ -513,12 +574,34 @@ function subscribeToRealtimeChats() {
 
     _chatRealtimeChannel = db
         .channel("fort-mart-live-chats")
-        .on("postgres_changes", { event: "*", schema: "public", table: "chat_messages" }, async () => {
-            await hydrateChatsFromSupabase();
-        })
-        .on("postgres_changes", { event: "*", schema: "public", table: "chat_threads" }, async () => {
-            await hydrateChatsFromSupabase();
-        })
+        .on(
+            "postgres_changes",
+            { event: "INSERT", schema: "public", table: "chat_messages" },
+            payload => {
+                handleRealtimeMessageUpdate(payload.new);
+            }
+        )
+        .on(
+            "postgres_changes",
+            { event: "UPDATE", schema: "public", table: "chat_messages" },
+            payload => {
+                handleRealtimeMessageUpdate(payload.new);
+            }
+        )
+        .on(
+            "postgres_changes",
+            { event: "DELETE", schema: "public", table: "chat_messages" },
+            async () => {
+                await hydrateChatsFromSupabase();
+            }
+        )
+        .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "chat_threads" },
+            async () => {
+                await hydrateChatsFromSupabase();
+            }
+        )
         .subscribe();
 }
 
@@ -595,9 +678,20 @@ function navigateToPage(targetPageId) {
         initializeProfileDetailsAccountManagementFieldsValues();
     } else if(targetPageId === 'prompt-workspace-aipage') {
         initPromptWorkspacePage();
-    } else if (targetPageId === 'admin-dashboard') 
-        searchBarPlaceholder.placeholder = "Search Users....."
-        renderAdminUsersManagementList();  
+    } else if (targetPageId === 'admin-dashboard') {
+        searchBarPlaceholder.placeholder = "Search Users.....";
+        const timeframeSelect = document.getElementById("admin-analytics-timeframe");
+        if (timeframeSelect) {
+            timeframeSelect.value = "All";
+        }
+        if (typeof renderAdminDashboardMetricsCounters === "function") {
+            renderAdminDashboardMetricsCounters();
+        }
+        if (typeof recalculateSystemAnalyticalMetricsSummary === "function") {
+            recalculateSystemAnalyticalMetricsSummary("All");
+        }
+        renderAdminUsersManagementList();
+    } 
 }
 
 /**
@@ -944,6 +1038,12 @@ function finalizeSuccessfulAuthenticationSequence(accountRecordMatch) {
     if (typeof subscribeToRealtimeChats === "function") {
         subscribeToRealtimeChats();
     }
+    if (typeof renderAdminDashboardMetricsCounters === "function") {
+        renderAdminDashboardMetricsCounters();
+    }
+    if (typeof recalculateSystemAnalyticalMetricsSummary === "function") {
+        recalculateSystemAnalyticalMetricsSummary("All");
+    }
 }
 
 /** Registration System Multi-step Engine Framework Array */
@@ -997,24 +1097,99 @@ function evaluateSignUpStepOneFormCompletenessStateValidation() {
     }
 }
 
-function executeProcessSignUpStepOneNextSequenceAction() {
-    const countryRawVal = document.getElementById("reg-country").value.split("|");
-    const identifierInputVal = document.getElementById("reg-identifier").value.trim();
+async function executeProcessSignUpStepOneNextSequenceAction() {
+    const countrySelect = document.getElementById("reg-country");
+    const identifierInput = document.getElementById("reg-identifier");
     const errFieldFeedback = document.getElementById("err-reg-step1-feedback");
-    
+    const nextButtonNode = document.getElementById("btn-signup-step1-next");
+
+    if (!countrySelect || !identifierInput || !errFieldFeedback) return;
+
+    const countryRawVal = countrySelect.value.split("|");
+    const dialingCode = (countryRawVal[1] || "").trim();
+    const identifierInputVal = identifierInput.value.trim();
+
     errFieldFeedback.classList.add("hidden-node");
-    const duplicateMatchCheck = SYSTEM_DATABASE.users.find(u => u.dialingCode === countryRawVal[1] && u.identifierText.toLowerCase() === identifierInputVal.toLowerCase());
-    if(duplicateMatchCheck) {
+    errFieldFeedback.innerText = "Input all information properly";
+
+    if (!dialingCode || !identifierInputVal) {
+        errFieldFeedback.innerText = "Please enter a valid email address.";
+        errFieldFeedback.classList.remove("hidden-node");
+        return;
+    }
+
+    // 1. Fast in-memory check first
+    const usersCache = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+    const duplicateInMemory = usersCache.find(
+        u =>
+            u &&
+            String(u.dialingCode || u.dialing_code || "").trim() === dialingCode &&
+            String(u.identifierText || u.identifier_text || "").trim().toLowerCase() === identifierInputVal.toLowerCase()
+    );
+
+    if (duplicateInMemory) {
         errFieldFeedback.innerText = "An account is already linked to this phone number/email address. Sign in.";
         errFieldFeedback.classList.remove("hidden-node");
         return;
     }
-    
-    SIGNUP_WIZARD_TEMPORARY_OBJECT.country = countryRawVal[0];
-    SIGNUP_WIZARD_TEMPORARY_OBJECT.dialingCode = countryRawVal[1];
-    SIGNUP_WIZARD_TEMPORARY_OBJECT.identifierText = identifierInputVal;
-    
-    renderSignUpModalWizardStepTwo();
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    if (!db) {
+        errFieldFeedback.innerText = "Unable to verify account right now. Please try again.";
+        errFieldFeedback.classList.remove("hidden-node");
+        return;
+    }
+
+    const originalBtnText = nextButtonNode ? nextButtonNode.innerText : "Next";
+    if (nextButtonNode) {
+        nextButtonNode.disabled = true;
+        nextButtonNode.classList.add("faintly-colored");
+        nextButtonNode.innerText = "Checking...";
+    }
+
+    try {
+        // 2. Authoritative database check regardless of initial hydration timing
+        const { data: existingUsers, error: checkError } = await db
+            .from("users")
+            .select("uid, dialing_code, identifier_text")
+            .eq("dialing_code", dialingCode)
+            .ilike("identifier_text", identifierInputVal)
+            .limit(1);
+
+        if (checkError) {
+            console.error("Signup duplicate check failed:", checkError.message);
+            errFieldFeedback.innerText = "Could not verify email availability. Please try again.";
+            errFieldFeedback.classList.remove("hidden-node");
+            return;
+        }
+
+        if (Array.isArray(existingUsers) && existingUsers.length > 0) {
+            errFieldFeedback.innerText = "An account is already linked to this phone number/email address. Sign in.";
+            errFieldFeedback.classList.remove("hidden-node");
+            return;
+        }
+
+        SIGNUP_WIZARD_TEMPORARY_OBJECT.country = countryRawVal[0];
+        SIGNUP_WIZARD_TEMPORARY_OBJECT.dialingCode = dialingCode;
+        SIGNUP_WIZARD_TEMPORARY_OBJECT.identifierText = identifierInputVal;
+
+        renderSignUpModalWizardStepTwo();
+    } catch (err) {
+        console.error("Unexpected error during signup duplicate check:", err);
+        errFieldFeedback.innerText = "Network error while checking account availability. Please try again.";
+        errFieldFeedback.classList.remove("hidden-node");
+    } finally {
+        const stillOnStepOne = document.getElementById("btn-signup-step1-next");
+        if (stillOnStepOne) {
+            stillOnStepOne.innerText = originalBtnText;
+            if (typeof evaluateSignUpStepOneFormCompletenessStateValidation === "function") {
+                evaluateSignUpStepOneFormCompletenessStateValidation();
+            } else {
+                stillOnStepOne.disabled = false;
+                stillOnStepOne.classList.remove("faintly-colored");
+            }
+        }
+    }
 }
 
 function renderSignUpModalWizardStepTwo() {
@@ -1547,6 +1722,23 @@ async function executeFinalizeAccountRegistrationPipelineSubmission() {
 
     SYSTEM_DATABASE.users.push(activeUserObj);
 
+    // Send Admin System Welcome Notification to the new user's inbox
+    if (typeof sendFortMartAdminSystemNotification === "function") {
+        const isBusiness = activeUserObj.accountType === "business";
+        const welcomeBody = isBusiness
+            ? `Welcome to Fort Mart, ${activeUserObj.identityName}! Your Business Account (${activeUserObj.businessName}) has been created. You can now list products, manage inventory, and promote listings on the leaderboard.`
+            : `Welcome to Fort Mart, ${activeUserObj.identityName}! Your account has been created successfully. Explore products, connect with sellers, or upgrade to a Business Account anytime to start selling.`;
+
+        await sendFortMartAdminSystemNotification(
+            activeUserObj.uid,
+            welcomeBody,
+            {
+                title: "Welcome to Fort Mart",
+                level: "success"
+            }
+        );
+    }
+
     // Save session UID state
     setSecureAuthCookie("fort_mart_logged_uid", activeUserObj.uid, 7);
     localStorage.setItem("fort_mart_cookie_fallback_uid", activeUserObj.uid);
@@ -1924,10 +2116,18 @@ async function executeCommitNewPasswordToSystemDatabase() {
     };
 
     APP_STATE.currentUser = clientUserObj;
+
+    await notifyUserOfPasswordChange(
+        clientUserObj.uid || clientUserObj.id || targetUid,
+        "reset via Forgot Password",
+        new Date()
+    );
+
     closeActiveModalDirectly('auth-modal');
     document.getElementById("welcome-modal").classList.add("active");
     renderMarketplaceProductsDisplayLoop();
     finalizeSuccessfulAuthenticationSequence(clientUserObj);
+    syncDrawerGuestTerminalNodeToActiveUser();
 }
 
 /**
@@ -2013,13 +2213,6 @@ const gridAdsPool = [
     { type: 'image', header: 'UI/UX Redesign', text: 'Modernize your brand identity.', src: 'fort-graphics-logo.png', url: 'https://graphics.fort-site.com.ng' },
     { type: 'image', header: 'Brand Identity Suite', text: 'Full branding packages available.', src: 'flyer-fort-landscape.png', url: 'https://graphics.fort-site.com.ng' },
     { type: 'image', header: 'Enterprise Software', text: 'Custom web platforms built for scale.', src: 'flyer-fort-2_ewnab_landscape.png', url: 'https://createawebsite.fortdevelopers.com.ng' }
-];
-
-// Ads displayed inside the 10% Sticky Footer Bar
-const footerAdsPool = [
-    { type: 'image', header: 'Sponsored: Fort Web Builder', text: 'Create your dream custom site.', src: 'flyer-fort-2_ewnab_landscape.png', url: 'https://createawebsite.fortdevelopers.com.ng' },
-    { type: 'image', header: 'Sponsored: Fort Graphics', text: 'Get high quality e-flyers today.', src: 'fort-graphics-logo.png', url: 'https://graphics.fort-site.com.ng' },
-    { type: 'image', header: 'Sponsored: Fort Dev Hub', text: 'Professional software engineering.', src: 'flyer-fort-landscape.png', url: 'https://fortdevelopers.com.ng' }
 ];
 
 /**
@@ -2221,40 +2414,6 @@ function renderMarketplaceProductsDisplayLoop() {
         }
     });
 }
-
-
-// ==========================================
-// STICKY FOOTER ADVERTISEMENT ENGINE
-// ==========================================
-
-function setupFooterAdBar() {
-    const footerContainer = document.getElementById("footer-ad-container");
-    if (!footerContainer) return;
-
-    // Fetch 1 ad from footer pool dynamically maintaining state sequence
-    const [currentAd] = getSequentialAdsChunk(footerAdsPool, 'lastFooterAdIndex', 1);
-    if (!currentAd) return;
-
-    let mediaHTML = (currentAd.type === 'video')
-        ? `<video src="${currentAd.src}" class="footer-ad-media" autoplay muted loop playsinline></video>`
-        : `<img src="${currentAd.src}" alt="Ad" class="footer-ad-media">`;
-
-    footerContainer.innerHTML = `
-        <div class="footer-ad-content" onclick="window.open('${currentAd.url}', '_blank', 'noopener,noreferrer')">
-            ${mediaHTML}
-            <div class="footer-ad-text-block">
-                <h4 class="footer-ad-title">${currentAd.header}</h4>
-                <p class="footer-ad-desc">${currentAd.text}</p>
-            </div>
-            <span class="footer-ad-badge">Ad</span>
-        </div>
-    `;
-}
-
-// Ensure the footer ad setup runs alongside dom ready
-window.addEventListener('DOMContentLoaded', () => {
-    setupFooterAdBar();
-});
 
 async function recordProductHitCount(productIdTokenKey) {
     if (!productIdTokenKey) return;
@@ -2863,6 +3022,10 @@ function renderUserConversationsLogRoster() {
 
     const currentUid = String(APP_STATE.currentUser.uid || APP_STATE.currentUser.id);
     const isAdmin = currentUid === "admin";
+    const chatsList = Array.isArray(SYSTEM_DATABASE.chats) ? SYSTEM_DATABASE.chats : [];
+    const usersList = Array.isArray(SYSTEM_DATABASE.users) ? SYSTEM_DATABASE.users : [];
+
+    const defaultAvatarSrc = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
 
     // --- FEATURE: SPECIAL ADMIN BROADCAST CHANNEL CONTROLS ---
     if (isAdmin) {
@@ -2889,14 +3052,58 @@ function renderUserConversationsLogRoster() {
             </div>
         `;
         logContainerTargetNode.appendChild(businessBroadcastNode);
-    }
+    } else {
+        // --- FEATURE: PINNED FORT MART SUPPORT CARD FOR USERS ---
+        const adminAccountRecord = usersList.find(
+            u => u && (String(u.uid) === "admin" || String(u.id) === "admin")
+        );
+        const adminAvatarSrc = (adminAccountRecord && adminAccountRecord.avatar) || defaultAvatarSrc;
 
-    const chatsList = Array.isArray(SYSTEM_DATABASE.chats) ? SYSTEM_DATABASE.chats : [];
-    const usersList = Array.isArray(SYSTEM_DATABASE.users) ? SYSTEM_DATABASE.users : [];
+        const adminThread = chatsList.find(c =>
+            Array.isArray(c.dynamicParticipants) &&
+            c.dynamicParticipants.map(String).includes(currentUid) &&
+            c.dynamicParticipants.map(String).includes("admin")
+        );
+
+        let supportPreviewText = "Tap here to contact Fort Mart Support";
+        if (adminThread && Array.isArray(adminThread.messageLog)) {
+            const validAdminMsgs = adminThread.messageLog.filter(
+                msg => !Array.isArray(msg.deletedBy) || !msg.deletedBy.map(String).includes(currentUid)
+            );
+            const lastAdminMsg = validAdminMsgs[validAdminMsgs.length - 1];
+            if (lastAdminMsg) {
+                if (lastAdminMsg.isDeletedForAll) {
+                    supportPreviewText = "This message was deleted";
+                } else if (lastAdminMsg.isFile) {
+                    supportPreviewText = `📁 [Attachment] ${lastAdminMsg.text || ""}`;
+                } else {
+                    supportPreviewText = String(lastAdminMsg.text || "").substring(0, 38);
+                }
+            }
+        }
+
+        const pinnedSupportNode = document.createElement("div");
+        pinnedSupportNode.className = `chat-thread-roster-row pinned-support-node ${APP_STATE.activeChatTargetUserHash === "admin" ? "active" : ""}`;
+        pinnedSupportNode.style.cssText = "border-left: 4px solid #10B981; background: linear-gradient(90deg, rgba(30,58,138,0.06) 0%, rgba(16,185,129,0.06) 100%);";
+        pinnedSupportNode.onclick = () => initialDirectMessageCommunicationPipelineSetup("admin");
+        pinnedSupportNode.innerHTML = `
+            <img src="${escapeRosterHtml(adminAvatarSrc)}" class="mini-profile-avatar circle-container" style="width:38px; height:38px;" alt="Fort Mart Support Avatar">
+            <div style="flex:1; overflow:hidden;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+                    <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:800;">Fort Mart Support</h5>
+                    <span style="font-size:0.65rem; background:#1E3A8A; color:#fff; padding:1px 6px; border-radius:4px; font-weight:700;">PINNED</span>
+                </div>
+                <p style="font-size:0.78rem; color:var(--fort-gray-slate); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(supportPreviewText)}</p>
+            </div>
+        `;
+        logContainerTargetNode.appendChild(pinnedSupportNode);
+    }
 
     const computedMatchingDialoguesArray = chatsList.filter(c =>
         Array.isArray(c.dynamicParticipants) &&
-        c.dynamicParticipants.map(String).includes(currentUid)
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        // Exclude 'admin' from the regular list for non-admin users since it's pinned at the top
+        (isAdmin || !c.dynamicParticipants.map(String).includes("admin"))
     );
 
     // --- FEATURE: RECENCY SORTING METHOD ---
@@ -2915,11 +3122,13 @@ function renderUserConversationsLogRoster() {
     computedMatchingDialoguesArray.sort((a, b) => getThreadSortScore(b) - getThreadSortScore(a));
 
     if (computedMatchingDialoguesArray.length === 0 && !isAdmin) {
-        logContainerTargetNode.innerHTML = `<div class="text-center" style="padding:20px; color:var(--fort-gray-slate); font-size:0.85rem;"><p>No active history logs tracking conversation threads instances detected within specified regional parameters profile databases.</p></div>`;
+        const emptyHintNode = document.createElement("div");
+        emptyHintNode.className = "text-center";
+        emptyHintNode.style.cssText = "padding:16px; color:var(--fort-gray-slate); font-size:0.82rem;";
+        emptyHintNode.innerHTML = `<p>No seller or buyer conversations yet.</p>`;
+        logContainerTargetNode.appendChild(emptyHintNode);
         return;
     }
-
-    const defaultAvatarSrc = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
 
     let missingUserFetched = false;
 
@@ -2931,7 +3140,6 @@ function renderUserConversationsLogRoster() {
             u => u && (String(u.uid) === opposingParticipantUid || String(u.id) === opposingParticipantUid)
         );
 
-        // If a participant isn't in SYSTEM_DATABASE.users yet, trigger a background refresh once
         if (!opposingAccountRecord && !missingUserFetched && typeof loadPlatformDatabaseStateFromWebStorage === "function") {
             missingUserFetched = true;
             loadPlatformDatabaseStateFromWebStorage().then(() => {
@@ -3073,6 +3281,50 @@ async function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerU
     activateMessengerConversationWorkspaceSessionBlock(targetUid);
 }
 
+async function markThreadMessagesAsSeen(thread, currentUidStr) {
+    if (!thread || !Array.isArray(thread.messageLog) || !currentUidStr) return;
+
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    const uidStr = String(currentUidStr);
+    const nowIso = new Date().toISOString();
+    const newlySeenMids = [];
+
+    thread.messageLog.forEach(msg => {
+        if (!msg || !msg.mid || msg.status === "failed" || msg.isDeletedForAll) return;
+        // Only mark messages sent by the other participant as seen by currentUidStr
+        if (String(msg.senderUid) === uidStr) return;
+
+        const currentSeen = Array.isArray(msg.seenBy) ? msg.seenBy.map(String) : [];
+        if (!currentSeen.includes(uidStr)) {
+            msg.seenBy = [...currentSeen, uidStr];
+            msg.seenAt = nowIso;
+            newlySeenMids.push(String(msg.mid));
+        }
+    });
+
+    if (newlySeenMids.length === 0) return;
+
+    if (db) {
+        const results = await Promise.all(
+            newlySeenMids.map(mid => {
+                const targetMsg = thread.messageLog.find(m => String(m.mid) === mid);
+                return db
+                    .from("chat_messages")
+                    .update({
+                        seen_by: targetMsg ? targetMsg.seenBy : [uidStr],
+                        seen_at: nowIso
+                    })
+                    .eq("mid", mid);
+            })
+        );
+
+        const failedUpdate = results.find(r => r && r.error);
+        if (failedUpdate) {
+            console.warn("Failed to update seen_by in Supabase:", failedUpdate.error.message);
+        }
+    }
+}
+
 function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUidValue) {
     const targetUid = String(targetCounterpartyUidValue || "");
     if (!targetUid) return;
@@ -3091,12 +3343,11 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
     const targetToolbarNodeElement = document.getElementById("chat-window-top-toolbar");
     if (!targetToolbarNodeElement) return;
 
-    // Ensure the outer toolbar container itself does not stay white
     targetToolbarNodeElement.style.background = "transparent";
     targetToolbarNodeElement.style.backgroundColor = "transparent";
 
     const headerGradientStyle =
-        "background: linear-gradient(135deg, #1E3A8A 0%, #0044cc 55%, #10B981 100%) !important; color: #FFFFFF !important;";
+        "background: linear-gradient(135deg, #1E3A8A 0%, #0044cc 55%, #10B981 100%) !important; color: #FFFFFF !important; position: relative;";
 
     const defaultAvatar =
         "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ffffff'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
@@ -3110,10 +3361,15 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
         targetToolbarNodeElement.innerHTML = `
             <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; ${headerGradientStyle} padding:8px 14px;" class="rounded-rect chat-header-gradient">
                 <div style="display:flex; align-items:center; gap:10px; color:#FFFFFF;">
-                    <button onclick="event.stopPropagation(); closePhoneConversationOverlayViewBlock()" class="mobile-close-chat-btn" style="background:none; border:none; color:#FFFFFF !important; font-size:1.3rem; margin-right:8px; padding: 0 5px; cursor:pointer;">
-                        ←
-                    </button>
                     <span style="font-weight:700; font-size:0.95rem; color:#FFFFFF !important;">📢 ${headlineLabel}</span>
+                </div>
+                <div class="chat-header-actions" style="display:flex; align-items:center; gap:8px; position:relative;">
+                    <div class="chat-options-menu-wrapper" style="position:relative;">
+                        <button type="button" class="chat-three-dot-btn" aria-label="Chat options" onclick="event.stopPropagation(); toggleChatHeaderOptionsDropdown(event)">⋮</button>
+                        <div id="chat-header-options-dropdown" class="chat-options-dropdown hidden-node">
+                            <button type="button" class="chat-dropdown-item" onclick="event.stopPropagation(); closeChatOptionsDropdown(); closeActiveChatWorkspace()">✕ Close Chat</button>
+                        </div>
+                    </div>
                 </div>
             </div>
         `;
@@ -3134,17 +3390,38 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
         targetToolbarNodeElement.innerHTML = `
             <div style="display:flex; align-items:center; gap:10px; width:100%; justify-content:space-between; ${headerGradientStyle} padding:8px 14px;" class="rounded-rect chat-header-gradient">
                 <div style="display:flex; align-items:center; gap:10px; cursor:pointer; color:#FFFFFF;" onclick="launchDetailedUserProfileContextOverlaySummaryModal('${safeTargetUidAttr}')">
-                    <button onclick="event.stopPropagation(); closePhoneConversationOverlayViewBlock()" class="mobile-close-chat-btn" style="background:none; border:none; color:#FFFFFF !important; font-size:1.3rem; margin-right:8px; padding: 0 5px; cursor:pointer;">
-                        ←
-                    </button>
                     <img src="${avatarSrc}" onerror="this.src='${defaultAvatar}'" style="width:32px; height:32px; object-fit:cover; border:2px solid rgba(255,255,255,0.85);" class="circle-container" alt="User Avatar Image Context">
                     <span style="font-weight:600; font-size:0.9rem; color:#FFFFFF !important;">${safeName}</span>
                 </div>
-                <div class="toolbar-buttons-sets" style="display:flex; gap:8px;">
-                    <button class="btn-danger" style="padding:4px 10px; font-size:0.75rem;" onclick="executeWipeEntireDialogueLogsHistoryContextChain()">Clear Chat</button>
+                <div class="toolbar-buttons-sets" style="display:flex; align-items:center; gap:8px; position:relative;">
+                    <button class="btn-danger desktop-only-clear-chat-btn" style="padding:4px 10px; font-size:0.75rem;" onclick="executeWipeEntireDialogueLogsHistoryContextChain()">Clear Chat</button>
+                    <div class="chat-options-menu-wrapper" style="position:relative;">
+                        <button type="button" class="chat-three-dot-btn" aria-label="Chat options" onclick="event.stopPropagation(); toggleChatHeaderOptionsDropdown(event)">⋮</button>
+                        <div id="chat-header-options-dropdown" class="chat-options-dropdown hidden-node">
+                            <button type="button" class="chat-dropdown-item mobile-only-clear-chat-item danger-item" onclick="event.stopPropagation(); closeChatOptionsDropdown(); executeWipeEntireDialogueLogsHistoryContextChain()">🗑️ Clear Chat</button>
+                            <button type="button" class="chat-dropdown-item" onclick="event.stopPropagation(); closeChatOptionsDropdown(); closeActiveChatWorkspace()">✕ Close Chat</button>
+                        </div>
+                    </div>
                 </div>
             </div>
         `;
+
+        const currentUid = APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id;
+        const threads = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+        const activeThread = threads.find(t => {
+            const participants = Array.isArray(t?.dynamicParticipants)
+                ? t.dynamicParticipants.map(String)
+                : [];
+            return (
+                currentUid &&
+                participants.includes(String(currentUid)) &&
+                participants.includes(targetUid)
+            );
+        });
+
+        if (activeThread && currentUid) {
+            markThreadMessagesAsSeen(activeThread, String(currentUid));
+        }
     }
 
     if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
@@ -3152,12 +3429,55 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
     }
 }
 
-function closePhoneConversationOverlayViewBlock() {
-    document.getElementById("chat-conversation-pane")?.classList.remove("phone-active-thread");
-    document.getElementById("chat-conversation-pane").classList.remove("phone-active-thread");
+function toggleChatHeaderOptionsDropdown(event) {
+    if (event) event.stopPropagation();
+    const dropdown = document.getElementById("chat-header-options-dropdown");
+    if (dropdown) {
+        dropdown.classList.toggle("hidden-node");
+    }
+}
+
+function closeChatOptionsDropdown() {
+    const dropdown = document.getElementById("chat-header-options-dropdown");
+    if (dropdown) {
+        dropdown.classList.add("hidden-node");
+    }
+}
+
+function closeActiveChatWorkspace() {
+    closeChatOptionsDropdown();
+    const conversationPane = document.getElementById("chat-conversation-pane");
+    if (conversationPane) {
+        conversationPane.classList.remove("phone-active-thread");
+    }
+
+    const activeWorkspaceBlockNode = document.getElementById("chat-pane-active-view");
+    if (activeWorkspaceBlockNode) {
+        activeWorkspaceBlockNode.classList.add("hidden-node");
+    }
+
+    const emptyNotice = document.getElementById("chat-pane-empty-notice");
+    if (emptyNotice) {
+        emptyNotice.classList.remove("hidden-node");
+    }
+
     APP_STATE.activeChatTargetUserHash = null;
     renderUserConversationsLogRoster();
-}    
+}
+
+function closePhoneConversationOverlayViewBlock() {
+    closeActiveChatWorkspace();
+}
+
+// Close dropdown automatically when clicking outside
+document.addEventListener("click", (e) => {
+    const dropdown = document.getElementById("chat-header-options-dropdown");
+    if (dropdown && !dropdown.classList.contains("hidden-node")) {
+        if (!e.target.closest(".chat-options-menu-wrapper")) {
+            dropdown.classList.add("hidden-node");
+        }
+    }
+});   
 
 function formatChatMessageTime(msg) {
     if (msg && msg.createdAt) {
@@ -3221,14 +3541,45 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
         c.dynamicParticipants.map(String).includes(targetUidStr)
     );
 
+    // --- FEATURE: ADMIN SUPPORT RULES BANNER AT THE TOP OF ADMIN CHAT ---
+    if (targetUidStr === "admin" && currentUidStr !== "admin") {
+        const quota = getUnansweredAdminSupportQuota(operationalThreadRecordData, currentUidStr);
+        const bannerNode = document.createElement("div");
+        bannerNode.style.cssText = "position:sticky; top:0; z-index:5; background:#fffbeb; border:1px solid #f59e0b; color:#92400e; padding:10px 12px; border-radius:8px; font-size:0.78rem; line-height:1.45; margin-bottom:10px; box-shadow:0 2px 6px rgba(0,0,0,0.06);";
+        bannerNode.innerHTML = `
+            <strong>⚠️ Fort Mart Support Guidelines:</strong>
+            <ul style="margin:4px 0 4px 16px; padding:0;">
+                <li>No repeated messages — keep your inquiry clear and direct.</li>
+                <li>You can send a maximum of <strong>2 text messages</strong> and <strong>1 file attachment</strong> before receiving a reply from support.</li>
+                <li><strong>Zero tolerance for abuse:</strong> Harassment or offensive language will result in account suspension.</li>
+            </ul>
+            <div style="font-weight:700; color:#78350f; margin-top:4px;">
+                Remaining before reply: ${Math.max(0, 2 - quota.textCount)} text message(s), ${Math.max(0, 1 - quota.fileCount)} file attachment.
+            </div>
+        `;
+        streamTargetBoxNode.appendChild(bannerNode);
+    }
+
     const messageLog = Array.isArray(operationalThreadRecordData?.messageLog)
         ? operationalThreadRecordData.messageLog
         : [];
 
     if (messageLog.length === 0) {
-        streamTargetBoxNode.innerHTML = `<div class='empty-placeholder' style='align-self:center; margin:auto;'><p style='color:var(--fort-gray-slate); font-size:0.85rem;'>Dialogue stream initialized. Type message lines below to execute securely transmitted communication.</p></div>`;
+        const emptyNotice = document.createElement("div");
+        emptyNotice.className = "empty-placeholder";
+        emptyNotice.style.cssText = "align-self:center; margin:auto;";
+        emptyNotice.innerHTML = `<p style='color:var(--fort-gray-slate); font-size:0.85rem;'>Dialogue stream initialized. Type message lines below to execute securely transmitted communication.</p>`;
+        streamTargetBoxNode.appendChild(emptyNotice);
         return;
     }
+
+    const recipientUidStr = String(targetUidStr || "");
+    const counterpartyUser = (Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : []).find(
+        u => u && String(u.uid || u.id) === recipientUidStr
+    );
+    const recipientAvatarSrc =
+        (counterpartyUser && counterpartyUser.avatar) ||
+        "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230288d1'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
 
     messageLog.forEach(msg => {
         if (!msg) return;
@@ -3238,7 +3589,7 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
         const failedTransmissionFlag = msg.status === "failed";
         const safeMid = escapeText(msg.mid);
         const safeText = escapeText(msg.text || "");
-        const safeMediaUrl = isSafeMediaSrc(msg.fileData) ? escapeText(msg.fileData) : "";
+        const safeMediaUrl = isSafeMediaSrc(msg.fileData) ? escapeText(msg.fileData) : (isSafeMediaSrc(msg.fileUrl) ? escapeText(msg.fileUrl) : "");
 
         const bubbleWrapperElementNode = document.createElement("div");
         bubbleWrapperElementNode.className = `chat-bubble-node rounded-rect ${outboundFlagCondition ? "outgoing-msg" : "incoming-msg"} ${failedTransmissionFlag ? "transmission-failed-node" : ""}`;
@@ -3246,6 +3597,29 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
         let dynamicTicksLayoutHTML = "";
         let bodyLayoutHTML = "";
         let downloadControlHTML = "";
+
+        if (outboundFlagCondition && !msg.isDeletedForAll) {
+            const seenByList = Array.isArray(msg.seenBy) ? msg.seenBy.map(String) : [];
+            const isSeenByRecipient = recipientUidStr !== "" && seenByList.includes(recipientUidStr);
+
+            if (failedTransmissionFlag) {
+                dynamicTicksLayoutHTML = `
+                    <span class="msg-status-indicator" title="Failed to send">
+                        <span class="msg-status-failed-badge" aria-label="Failed">!</span>
+                    </span>
+                `;
+            } else if (isSeenByRecipient) {
+                dynamicTicksLayoutHTML = `
+                    <span class="msg-status-indicator" title="Seen">
+                        <img src="${escapeText(recipientAvatarSrc)}" class="msg-status-seen-avatar" alt="Seen">
+                    </span>
+                `;
+            } else {
+                dynamicTicksLayoutHTML = `
+                    <span class="msg-status-indicator msg-status-sent" title="Sent" aria-label="Sent">✓</span>
+                `;
+            }
+        }
 
         if (msg.isDeletedForAll) {
             bodyLayoutHTML = `<p style="word-break:break-word; font-style:italic; opacity:0.75;">This message was deleted</p>`;
@@ -3366,14 +3740,6 @@ async function sendChatMessageDirect() {
         return;
     }
 
-    if (targetUidStr === "admin") {
-        if (typeof showTopRightToast === "function") {
-            showTopRightToast("The Fort Mart profile can't be replied.", "info");
-        }
-        textInputNodeElement.value = "";
-        return;
-    }
-
     if (!Array.isArray(SYSTEM_DATABASE.chats)) {
         SYSTEM_DATABASE.chats = [];
     }
@@ -3383,6 +3749,20 @@ async function sendChatMessageDirect() {
         c.dynamicParticipants.map(String).includes(currentUidStr) &&
         c.dynamicParticipants.map(String).includes(targetUidStr)
     );
+
+    // --- FEATURE: ENFORCE MAX 2 TEXT MESSAGES BEFORE ADMIN REPLY ---
+    if (targetUidStr === "admin" && currentUidStr !== "admin") {
+        const quota = getUnansweredAdminSupportQuota(operationalThreadRecordData, currentUidStr);
+        if (!quota.canSendText) {
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast(
+                    "You have reached the limit of 2 text messages. Please wait for Fort Mart Support to reply before sending more.",
+                    "error"
+                );
+            }
+            return;
+        }
+    }
 
     const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
     const nowIso = new Date().toISOString();
@@ -3654,13 +4034,6 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
     const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
     if (!currentUid || !targetUid) return;
 
-    if (targetUid === "admin") {
-        if (typeof showTopRightToast === "function") {
-            showTopRightToast("The Fort Mart profile can't be replied.", "info");
-        }
-        return;
-    }
-
     const isImage = singleFileReference.type.startsWith("image/");
     const isVideo = singleFileReference.type.startsWith("video/");
 
@@ -3693,6 +4066,20 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
         c.dynamicParticipants.map(String).includes(currentUid) &&
         c.dynamicParticipants.map(String).includes(targetUid)
     );
+
+    // --- FEATURE: ENFORCE MAX 1 FILE ATTACHMENT BEFORE ADMIN REPLY ---
+    if (targetUid === "admin" && currentUid !== "admin") {
+        const quota = getUnansweredAdminSupportQuota(thread, currentUid);
+        if (!quota.canSendFile) {
+            if (typeof showTopRightToast === "function") {
+                showTopRightToast(
+                    "You have already attached 1 file. Please wait for Fort Mart Support to reply before sending another file.",
+                    "error"
+                );
+            }
+            return;
+        }
+    }
 
     const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
     const nowIso = new Date().toISOString();
@@ -3765,7 +4152,6 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
         localMessage.fileUrl = uploadedUrl;
         localMessage.fileData = uploadedUrl;
     } else {
-        // Fallback preview if upload failed so Retry can still attempt upload
         localMessage.fileData = await new Promise(resolve => {
             const reader = new FileReader();
             reader.onload = e => resolve(e.target.result || "");
@@ -3816,6 +4202,9 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
 
         if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
             syncPlatformDatabaseStateToWebStorage();
+        }
+        if (typeof executeAutoReplyEvaluationProcessFrame === "function") {
+            executeAutoReplyEvaluationProcessFrame(thread);
         }
     }
 
@@ -4272,10 +4661,91 @@ function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
 
     const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
     const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
-    if (!currentUid || !targetUid || targetUid === "admin") {
+    if (!currentUid || !targetUid) {
         return;
     }
 
+    // 1. NEVER trigger regular user auto-replies when the Admin is replying to a user
+    if (currentUid === "admin") {
+        return;
+    }
+
+    // 2. ALWAYS trigger the dedicated Fort Mart Support auto-reply when a user messages Admin
+    if (targetUid === "admin") {
+        const validMessages = operationalThreadRecordData.messageLog.filter(
+            m => m && m.status !== "failed" && !m.isDeletedForAll
+        );
+        if (validMessages.length === 0) return;
+
+        const latestMessage = validMessages[validMessages.length - 1];
+        if (String(latestMessage.senderUid) !== currentUid) return;
+
+        // Avoid duplicating the auto-reply if the previous message was already an admin auto-reply
+        const prevMessage = validMessages.length > 1 ? validMessages[validMessages.length - 2] : null;
+        if (prevMessage && String(prevMessage.mid || "").startsWith("m_admin_auto_")) {
+            return;
+        }
+
+        setTimeout(async () => {
+            const nowIso = new Date().toISOString();
+            const formattedTimestamp = new Date(nowIso).toLocaleTimeString([], {
+                day: "2-digit",
+                month: "2-digit",
+                year: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit"
+            });
+
+            const adminAutoReplyMsg = {
+                mid: "m_admin_auto_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+                senderUid: "admin",
+                text: FORT_MART_SUPPORT_AUTO_REPLY_TEXT,
+                createdAt: nowIso,
+                timestamp: formattedTimestamp
+            };
+
+            operationalThreadRecordData.messageLog.push(adminAutoReplyMsg);
+
+            const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+            if (db && operationalThreadRecordData.chatId) {
+                const { error } = await db
+                    .from("chat_messages")
+                    .insert([{
+                        mid: adminAutoReplyMsg.mid,
+                        chat_id: operationalThreadRecordData.chatId,
+                        sender_uid: "admin",
+                        text: adminAutoReplyMsg.text,
+                        is_file: false,
+                        is_image: false,
+                        is_video: false,
+                        file_url: null,
+                        file_path: null,
+                        deleted_by: [],
+                        is_deleted_for_all: false,
+                        created_at: nowIso,
+                        display_timestamp: formattedTimestamp
+                    }]);
+
+                if (error) {
+                    console.warn("Could not persist admin support auto-reply to Supabase:", error.message);
+                }
+            }
+
+            if (typeof renderUserConversationsLogRoster === "function") {
+                renderUserConversationsLogRoster();
+            }
+            if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+                refreshMessengerActiveStreamBubblesDisplayList();
+            }
+            if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
+                syncPlatformDatabaseStateToWebStorage();
+            }
+        }, 1000);
+
+        return;
+    }
+
+    // 3. Standard user-to-user auto-reply logic (strictly non-admin chats)
     const usersList = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
     const counterpartyAccountProfile = usersList.find(
         u => u && String(u.uid || u.id) === targetUid
@@ -4289,7 +4759,6 @@ function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
         return;
     }
 
-    // Filter valid messages between the two users (excluding failed messages or deleted-for-all placeholders)
     const validMessages = operationalThreadRecordData.messageLog.filter(
         m => m && m.status !== "failed" && !m.isDeletedForAll
     );
@@ -4299,7 +4768,6 @@ function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
     }
 
     const latestMessage = validMessages[validMessages.length - 1];
-    // Only trigger when the latest message was just sent by the current user
     if (String(latestMessage.senderUid) !== currentUid) {
         return;
     }
@@ -4308,7 +4776,6 @@ function executeAutoReplyEvaluationProcessFrame(operationalThreadRecordData) {
     let shouldSendAutoReply = false;
 
     if (validMessages.length === 1) {
-        // First message ever in this thread
         shouldSendAutoReply = true;
     } else {
         const previousMessage = validMessages[validMessages.length - 2];
@@ -5451,6 +5918,14 @@ async function executeSaveProfileWizardModificationsToDatabase(targetFieldNameSt
 
     APP_STATE.currentUser = updatedClientUser;
 
+    if (targetFieldNameStringTokenKey === 'secretKey') {
+        await notifyUserOfPasswordChange(
+            updatedClientUser.uid || updatedClientUser.id,
+            "changed via Profile Settings",
+            new Date()
+        );
+    }
+
     closeActiveModalDirectly('auth-modal');
     if (typeof initializeProfileDetailsAccountManagementFieldsValues === "function") {
         initializeProfileDetailsAccountManagementFieldsValues();
@@ -6269,20 +6744,6 @@ async function sendFortMartAdminSystemNotification(targetOrPayload, messageArg =
   }
 
   if (db) {
-    const { error: notifError } = await db
-      .from("admin_notifications")
-      .insert([{
-        target_user_id: targetUserId,
-        title,
-        message,
-        level,
-        created_at: nowIso
-      }]);
-
-    if (notifError) {
-      console.error("Error saving admin notification to Supabase:", notifError.message);
-    }
-
     const { error: threadError } = await db
       .from("chat_threads")
       .upsert([{
@@ -6382,25 +6843,74 @@ function displayConfirmationModalOverlayAction(messageStringText, callbackFuncti
 /**
  * Privileged Platform System Monitoring Operations Analytics Calculation Metrics Control Module Subsystem
  */
-function recalculateSystemAnalyticalMetricsSummary(selectedTimeframeContextStringValueWindowValueStringKey) {
-    // Generate pseudo randomized tracking metrics numbers logs values profiles arrays shifts constrained safely checking filters
+async function recalculateSystemAnalyticalMetricsSummary(selectedTimeframeContextStringValueWindowValueStringKey = "All") {
     const hoursLabelNode = document.getElementById("lbl-metric-hours");
     const topProdLabelNode = document.getElementById("lbl-metric-top-product");
     const topUserLabelNode = document.getElementById("lbl-metric-top-user");
-    
-    if(selectedTimeframeContextStringValueWindowValueStringKey === 'Today') {
-        hoursLabelNode.innerText = "42 Hrs Active Session Execution Telemetry Logs";
-        topProdLabelNode.innerText = "Smart OLED Television Set 4K Set Frame Array [ID: #p2]";
-        topUserLabelNode.innerText = "Anonymous Client Broker Session Node Line Trace Vector Pointer #742";
-    } else if(selectedTimeframeContextStringValueWindowValueStringKey === 'Yesterday') {
-        hoursLabelNode.innerText = "94 Hrs Aggregated Cluster Session Close Log Execution Telemetry Logs";
-        topProdLabelNode.innerText = "Premium Wireless Noise-Cancelling Headphones [ID: #p1]";
-        topUserLabelNode.innerText = "Sarah Enterprise Hub (ID: #user_sarah)";
-    } else {
-        hoursLabelNode.innerText = "1,482 Hrs Total Active Running Service Infrastructure Analytics Logs Telemetry Parameters Matrix Units Metrics Data Profiles Elements Lines";
-        topProdLabelNode.innerText = "Premium Wireless Noise-Cancelling Headphones System Inventory Component Log Baseline Registry Asset [ID: #p1]";
-        topUserLabelNode.innerText = "Sarah Enterprise Hub Tracking Infrastructure Identity Master Accounting Ledger Profile Mapping Key Node Target Token Value Row #user_sarah Register Metrics Analysis";
+
+    if (!hoursLabelNode || !topProdLabelNode || !topUserLabelNode) return;
+
+    const timeframe = selectedTimeframeContextStringValueWindowValueStringKey || "All";
+    const bounds = getTimeframeBounds(timeframe);
+
+    // Ensure users & products are loaded if SYSTEM_DATABASE hasn't hydrated yet
+    const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+    let products = Array.isArray(SYSTEM_DATABASE?.products) ? SYSTEM_DATABASE.products : [];
+    let users = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+
+    if (db && products.length === 0 && typeof hydrateProductsCacheFromSupabase === "function") {
+        await hydrateProductsCacheFromSupabase();
+        products = Array.isArray(SYSTEM_DATABASE?.products) ? SYSTEM_DATABASE.products : [];
     }
+
+    if (db && users.length === 0 && typeof loadPlatformDatabaseStateFromWebStorage === "function") {
+        await loadPlatformDatabaseStateFromWebStorage();
+        users = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+    }
+
+    const filteredProducts = products.filter(p => p && isRowInTimeframe(p, bounds));
+    const productPool = filteredProducts.length > 0 || bounds.start === -Infinity ? filteredProducts : products;
+
+    // 1. Total clicks / engagement metric across products in timeframe
+    const totalClicks = productPool.reduce((sum, p) => sum + (Number(p.clickCount ?? p.click_count ?? 0) || 0), 0);
+    const activeListingsCount = productPool.length;
+
+    // 2. Top product by clickCount
+    const topProduct = [...productPool].sort(
+        (a, b) => (Number(b.clickCount ?? b.click_count ?? 0) || 0) - (Number(a.clickCount ?? a.click_count ?? 0) || 0)
+    )[0];
+
+    // 3. Top user/seller by total clicks across their products (or newest/most active user)
+    const clicksByOwner = new Map();
+    productPool.forEach(p => {
+        const ownerId = String(p.ownerUid ?? p.owner_uid ?? "");
+        if (!ownerId || ownerId === "admin") return;
+        const c = Number(p.clickCount ?? p.click_count ?? 0) || 0;
+        clicksByOwner.set(ownerId, (clicksByOwner.get(ownerId) || 0) + c);
+    });
+
+    let topUserLabel = "No user activity recorded";
+    if (clicksByOwner.size > 0) {
+        const [topOwnerId, topOwnerClicks] = [...clicksByOwner.entries()].sort((a, b) => b[1] - a[1])[0];
+        const matchedUser = users.find(u => String(u.uid || u.id) === topOwnerId);
+        const userName = matchedUser
+            ? (matchedUser.businessName || matchedUser.business_name || matchedUser.identityName || matchedUser.identity_name || topOwnerId)
+            : topOwnerId;
+        topUserLabel = `${userName} (${topOwnerClicks.toLocaleString()} clicks | ID: ${topOwnerId})`;
+    } else if (users.length > 0) {
+        const nonAdminUsers = users.filter(u => String(u.uid || u.id) !== "admin");
+        const fallbackUser = nonAdminUsers[0] || users[0];
+        const userName = fallbackUser.businessName || fallbackUser.business_name || fallbackUser.identityName || fallbackUser.identity_name || fallbackUser.uid;
+        topUserLabel = `${userName} (ID: ${fallbackUser.uid || fallbackUser.id})`;
+    }
+
+    const scopePrefix = timeframe === "Today" || timeframe === "Yesterday" ? `${timeframe}: ` : "All Time: ";
+
+    hoursLabelNode.innerText = `${scopePrefix}${totalClicks.toLocaleString()} Total Clicks across ${activeListingsCount.toLocaleString()} Listings`;
+    topProdLabelNode.innerText = topProduct
+        ? `${topProduct.name || topProduct.title || "Untitled"} (${(Number(topProduct.clickCount ?? topProduct.click_count ?? 0) || 0).toLocaleString()} clicks | ID: ${topProduct.pid || topProduct.id})`
+        : "No product data available";
+    topUserLabelNode.innerText = topUserLabel;
 }
 
 function executeFilteringSettingsContentPaneRowsNodesDisplay(searchQueryStringTextStringSyntaxPhrase) {
@@ -7996,42 +8506,16 @@ async function processBusinessUpgradePaymentSuccess() {
     APP_STATE.currentUser.businessInfo = updatedUserRow.business_info;
     APP_STATE.currentUser.business_info = updatedUserRow.business_info;
 
-    // 4. Automated Message saved to SYSTEM_DATABASE.chats
-    const adminMessageText = "Congratulations! Your account has been successfully upgraded to a Business Account. You now have full access to business features on Fort Mart.";
-    const targetChatId = "chat_admin_" + userUid;
-    const formattedTimestamp = new Date().toLocaleTimeString([], {
-        day: "2-digit",
-        month: "2-digit",
-        year: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit"
-    });
-
-    let adminChatThread = SYSTEM_DATABASE.chats.find(
-        c => c.chatId === targetChatId || (c.dynamicParticipants.includes("admin") && c.dynamicParticipants.includes(userUid))
-    );
-
-    if (adminChatThread) {
-        adminChatThread.messageLog.push({
-            mid: "msg_" + Date.now(),
-            senderUid: "admin",
-            text: adminMessageText,
-            timestamp: formattedTimestamp
-        });
-    } else {
-        adminChatThread = {
-            chatId: targetChatId,
-            dynamicParticipants: ["admin", userUid],
-            messageLog: [
-                {
-                    mid: "msg_" + Date.now(),
-                    senderUid: "admin",
-                    text: adminMessageText,
-                    timestamp: formattedTimestamp
-                }
-            ]
-        };
-        SYSTEM_DATABASE.chats.push(adminChatThread);
+    // 4. Send persistent system notification via admin chat thread & Supabase
+    if (typeof sendFortMartAdminSystemNotification === "function") {
+        await sendFortMartAdminSystemNotification(
+            userUid,
+            "Your account has been successfully upgraded to a Business Account. You now have full access to business features on Fort Mart.",
+            {
+                title: "Congratulations",
+                level: "success"
+            }
+        );
     }
 
     // 5. Commit local sync marker & refresh UI views
@@ -8591,3 +9075,162 @@ async function persistSupabaseChatMessage({
 
   return data || payload;
 }
+
+function formatPasswordChangeTimestamp(dateObj = new Date()) {
+    return dateObj.toLocaleString([], {
+        year: "numeric",
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit"
+    });
+}
+
+async function notifyUserOfPasswordChange(targetUserId, sourceLabel, changedAtDate = new Date()) {
+    if (typeof sendFortMartAdminSystemNotification !== "function" || !targetUserId) {
+        return;
+    }
+
+    const formattedTime = formatPasswordChangeTimestamp(changedAtDate);
+    const message = `Security Alert: Your account password was ${sourceLabel} on ${formattedTime}. If you did not make this change, contact support immediately.`;
+
+    await sendFortMartAdminSystemNotification(targetUserId, message, {
+        title: "Password Updated",
+        level: "info"
+    });
+}
+
+const FORT_MART_SUPPORT_AUTO_REPLY_TEXT =
+    "Thank you for contacting Fort Mart Support. We have received your inquiry, and a member of our support team will review it and get back to you shortly.";
+
+/**
+ * Helper: Evaluates how many text and file messages a user has sent to Admin
+ * since the Admin's last real (non-auto-reply) response.
+ */
+function getUnansweredAdminSupportQuota(thread, currentUid) {
+    const messages = Array.isArray(thread?.messageLog) ? thread.messageLog : [];
+    const currentUidStr = String(currentUid);
+
+    let lastRealAdminIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (!m || m.isDeletedForAll) continue;
+        const sender = String(m.senderUid || "");
+        const mid = String(m.mid || "");
+        // Ignore automated support replies when checking if a live admin has answered
+        if (sender === "admin" && !mid.startsWith("m_admin_auto_")) {
+            lastRealAdminIndex = i;
+            break;
+        }
+    }
+
+    let textCount = 0;
+    let fileCount = 0;
+
+    for (let i = lastRealAdminIndex + 1; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m || m.status === "failed" || m.isDeletedForAll) continue;
+        if (String(m.senderUid) === currentUidStr) {
+            if (m.isFile) {
+                fileCount++;
+            } else {
+                textCount++;
+            }
+        }
+    }
+
+    return {
+        textCount,
+        fileCount,
+        canSendText: textCount < 2,
+        canSendFile: fileCount < 1
+    };
+}
+
+function getTimeframeBounds(timeframeKey) {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
+
+    if (timeframeKey === "Today") {
+        return { start: startOfToday, end: Infinity };
+    }
+    if (timeframeKey === "Yesterday") {
+        return { start: startOfYesterday, end: startOfToday };
+    }
+    return { start: -Infinity, end: Infinity };
+}
+
+function parseRowTimestampMs(row) {
+    if (!row) return null;
+    const raw = row.created_at || row.createdAt || row.updated_at || row.updatedAt;
+    if (!raw) return null;
+    const ms = Date.parse(raw);
+    return Number.isNaN(ms) ? null : ms;
+}
+
+function isRowInTimeframe(row, bounds) {
+    const ms = parseRowTimestampMs(row);
+    // If rows don't have created_at timestamps, include them in All-time,
+    // or in Today/Yesterday only if you actually track timestamps on those tables.
+    if (ms === null) {
+        return bounds.start === -Infinity;
+    }
+    return ms >= bounds.start && ms < bounds.end;
+}
+
+async function syncSeenStatusForActiveThread(thread) {
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const activeTargetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!thread || !currentUid || APP_STATE?.activeViewPage !== "messages") return;
+
+    const participants = Array.isArray(thread.dynamicParticipants)
+        ? thread.dynamicParticipants.map(String)
+        : [];
+    const isThreadCurrentlyOpen =
+        participants.includes(currentUid) &&
+        activeTargetUid !== "" &&
+        participants.includes(activeTargetUid);
+
+    if (!isThreadCurrentlyOpen) return;
+
+    const beforeCount = (thread.messageLog || []).reduce(
+        (acc, m) => acc + (Array.isArray(m.seenBy) ? m.seenBy.length : 0),
+        0
+    );
+
+    await markThreadMessagesAsSeen(thread, currentUid);
+
+    const afterCount = (thread.messageLog || []).reduce(
+        (acc, m) => acc + (Array.isArray(m.seenBy) ? m.seenBy.length : 0),
+        0
+    );
+
+    if (afterCount > beforeCount) {
+        if (typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
+        if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") {
+            refreshMessengerActiveStreamBubblesDisplayList();
+        }
+    }
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "");
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "");
+    if (!currentUid || !targetUid || APP_STATE?.activeViewPage !== "messages") return;
+
+    const activeThread = (SYSTEM_DATABASE.chats || []).find(t => {
+        const participants = Array.isArray(t?.dynamicParticipants)
+            ? t.dynamicParticipants.map(String)
+            : [];
+        return participants.includes(currentUid) && participants.includes(targetUid);
+    });
+
+    if (activeThread) {
+        syncSeenStatusForActiveThread(activeThread);
+    }
+});
