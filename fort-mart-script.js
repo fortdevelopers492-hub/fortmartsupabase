@@ -58,55 +58,72 @@ if (!SYSTEM_DATABASE.pinnedLeaderboard) {
     SYSTEM_DATABASE.pinnedLeaderboard = []; // Max 20 slots containing product 'pid' strings
 }
 
-/**
- * Utility Helper: Sets a browser cookie
- */
-/**
- * Sets a secure browser cookie optimized for HTTPS, HTTP, and local filesystem environments
- */
+const FILE_COOKIE_PREFIX = "fort_mart_cookie_";
+
 function setSecureAuthCookie(name, value, days) {
+    const protocol = window.location.protocol;
+    const stringValue = value === null || value === undefined ? "" : String(value);
+
+    if (protocol !== "http:" && protocol !== "https:") {
+        try {
+            if (stringValue) {
+                localStorage.setItem(FILE_COOKIE_PREFIX + name, stringValue);
+            } else {
+                localStorage.removeItem(FILE_COOKIE_PREFIX + name);
+            }
+        } catch (err) {
+            console.warn("Local storage fallback failed:", err);
+        }
+        return;
+    }
+
     let expires = "";
-    if (days) {
+    if (typeof days === "number" && !Number.isNaN(days)) {
         const date = new Date();
-        date.setTime(date.getTime() + (days * 24 * 60 * 60 * 1000));
+        date.setTime(date.getTime() + days * 24 * 60 * 60 * 1000);
         expires = "; expires=" + date.toUTCString();
     }
-    
-    const protocol = window.location.protocol;
-    
-    // Base configuration parameters
-    let cookieString = name + "=" + encodeURIComponent(value) + expires + "; path=/";
-    
+
+    let cookieString = `${name}=${encodeURIComponent(stringValue)}${expires}; path=/`;
     if (protocol === "https:") {
-        // Enforce maximum production security requirements over encrypted HTTPS networks
         cookieString += "; Secure; SameSite=Strict";
-        document.cookie = cookieString;
-    } else if (protocol === "http:") {
-        // Relax strict policies for standard unencrypted local development servers (http://localhost)
-        cookieString += "; SameSite=Lax";
-        document.cookie = cookieString;
     } else {
-        // file:// or other protocols do not support setting cookies; log a silent note
-        console.warn("Cookies are not supported on the current protocol context:", protocol);
+        cookieString += "; SameSite=Lax";
     }
+    document.cookie = cookieString;
 }
 
 function getSecureAuthCookie(name) {
+    const protocol = window.location.protocol;
+    if (protocol !== "http:" && protocol !== "https:") {
+        try {
+            return localStorage.getItem(FILE_COOKIE_PREFIX + name);
+        } catch (err) {
+            return null;
+        }
+    }
+
     const nameEQ = name + "=";
-    const ca = document.cookie.split(';');
-    for (let i = 0; i < ca.length; i++) {
-        let c = ca[i];
-        while (c.charAt(0) === ' ') c = c.substring(1, c.length);
-        if (c.indexOf(nameEQ) === 0) return decodeURIComponent(c.substring(nameEQ.length, c.length));
+    const parts = document.cookie.split(";");
+    for (let i = 0; i < parts.length; i++) {
+        let c = parts[i].trim();
+        if (c.indexOf(nameEQ) === 0) {
+            return decodeURIComponent(c.substring(nameEQ.length));
+        }
     }
     return null;
 }
 
-/**
- * Utility Helper: Deletes a browser cookie
- */
 function eraseSecureAuthCookie(name) {
-    document.cookie = name + '=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT; SameSite=Strict';
+    try {
+        localStorage.removeItem(FILE_COOKIE_PREFIX + name);
+        localStorage.removeItem("fort_mart_cookie_fallback_uid");
+    } catch (err) {
+        // Ignore storage errors
+    }
+
+    const sameSiteAttr = window.location.protocol === "https:" ? "; SameSite=Strict; Secure" : "; SameSite=Lax";
+    document.cookie = `${name}=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT${sameSiteAttr}`;
 }
 
 /**
@@ -305,18 +322,18 @@ async function loadPlatformDatabaseStateFromWebStorage() {
 }
 
 // System Init Bootstrap Hooks Lifecycle Engine Activation Loop
-window.addEventListener("DOMContentLoaded", () => {
-    // 1. Initialize baseline local/session state immediately (instant UI)
+window.addEventListener("DOMContentLoaded", async () => {
+    // 1. Hydrate users first so cookie session lookup has real user records
     if (typeof loadPlatformDatabaseStateFromWebStorage === "function") {
-        loadPlatformDatabaseStateFromWebStorage();
+        await loadPlatformDatabaseStateFromWebStorage();
     }
 
-    // 2. Handle authentication modals or session restoration right away
+    // 2. Restore session from cookie / fallback now that users are loaded
     if (typeof triggerAuthenticationModalSequence === "function") {
-        triggerAuthenticationModalSequence();
+        await triggerAuthenticationModalSequence();
     }
 
-    // 3. Render initial UI immediately so the screen never feels frozen
+    // 3. Render initial UI immediately
     if (typeof renderMarketplaceProductsDisplayLoop === "function") {
         renderMarketplaceProductsDisplayLoop();
     }
@@ -327,26 +344,12 @@ window.addEventListener("DOMContentLoaded", () => {
         buildCategoryRibbonFilterInterfaceElements();
     }
 
-    // 4. Fetch Supabase data in the background without blocking the page
-    loadLeaderboardFromSupabase().then(() => {
-        // Re-render leaderboard & marketplace once cloud slots arrive
-        if (typeof renderMarketplaceProductsDisplayLoop === "function") {
-            renderMarketplaceProductsDisplayLoop();
-        }
-        if (typeof renderAccountInventoryLedgerManagementDashboardGrid === "function") {
-            renderAccountInventoryLedgerManagementDashboardGrid();
-        }
-    });
-
-    if (typeof loadAdminSlotFromSupabase === "function") {
-        loadAdminSlotFromSupabase().then(() => {
-            if (typeof renderMarketplaceProductsDisplayLoop === "function") {
-                renderMarketplaceProductsDisplayLoop();
-            }
-        });
-    }
-
-    hydrateProductsCacheFromSupabase().then(() => {
+    // 4. Hydrate remaining tables/slots in background
+    Promise.allSettled([
+        typeof loadLeaderboardFromSupabase === "function" ? loadLeaderboardFromSupabase() : Promise.resolve(),
+        typeof loadAdminSlotFromSupabase === "function" ? loadAdminSlotFromSupabase() : Promise.resolve(),
+        typeof hydrateProductsCacheFromSupabase === "function" ? hydrateProductsCacheFromSupabase() : Promise.resolve()
+    ]).then(() => {
         if (typeof renderMarketplaceProductsDisplayLoop === "function") {
             renderMarketplaceProductsDisplayLoop();
         }
@@ -357,6 +360,10 @@ window.addEventListener("DOMContentLoaded", () => {
             renderAdminDashboardMetricsCounters();
         }
     });
+
+    if (typeof handleProductUrlRouting === "function") {
+        handleProductUrlRouting();
+    }
 });
 
 async function hydrateProductsCacheFromSupabase() {
@@ -787,22 +794,41 @@ function displayConfirmationModalOverlayAction(message, onConfirmCallback) {
 /**
  * Authentication Sequence initializing via Cookies with a Local Storage fallback for file:// protocols
  */
-function triggerAuthenticationModalSequence() {
+async function triggerAuthenticationModalSequence() {
     try {
-        // 1. Try to read from browser cookies first (Works on https:// and http://)
         let savedUid = getSecureAuthCookie("fort_mart_logged_uid");
-
-        // 2. Fallback check: If cookies aren't set or blocked (e.g. running via file://), check local storage fallback
         if (!savedUid) {
             savedUid = localStorage.getItem("fort_mart_cookie_fallback_uid");
         }
 
-        if (savedUid && typeof SYSTEM_DATABASE !== 'undefined' && SYSTEM_DATABASE.users) {
-            // Find user in the system database array
-            const accountRecordMatch = SYSTEM_DATABASE.users.find(u => u.uid === savedUid);
-            
+        if (savedUid) {
+            let accountRecordMatch = Array.isArray(SYSTEM_DATABASE?.users)
+                ? SYSTEM_DATABASE.users.find(u => String(u.uid) === String(savedUid))
+                : null;
+
+            const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
+            if (!accountRecordMatch && db) {
+                const { data, error } = await db
+                    .from("users")
+                    .select("*")
+                    .eq("uid", savedUid)
+                    .maybeSingle();
+
+                if (!error && data) {
+                    accountRecordMatch = {
+                        ...data,
+                        identityName: data.identity_name,
+                        accountType: data.account_type,
+                        dialingCode: data.dialing_code,
+                        identifierText: data.identifier_text,
+                        secretKey: data.secret_key,
+                        businessName: data.business_name,
+                        businessInfo: data.business_info
+                    };
+                }
+            }
+
             if (accountRecordMatch) {
-                // Bypass login prompt modal structures entirely and validate session
                 finalizeSuccessfulAuthenticationSequence(accountRecordMatch);
                 return;
             } else {
@@ -812,13 +838,11 @@ function triggerAuthenticationModalSequence() {
         }
     } catch (e) {
         console.error("Authentication initialization exception context:", e);
-        eraseSecureAuthCookie("fort_mart_logged_uid");
-        localStorage.removeItem("fort_mart_cookie_fallback_uid");
     }
 
-    // Default flow if no session token profile is active
     renderSignInModalStepContentLayout();
-    document.getElementById("auth-modal").classList.add("active");
+    const authModal = document.getElementById("auth-modal");
+    if (authModal) authModal.classList.add("active");
 }
 
 /**
