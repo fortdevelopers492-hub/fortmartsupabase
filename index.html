@@ -167,6 +167,12 @@
                                         <button onclick="clearMessagesSelectionContextTracker()" class="btn-sm-pencil" style="background-color: #edf2f7; color: #4a5568;">Cancel</button>
                                     </div>
                                 </div>
+
+                                <!-- Add this directly above <div id="chat-input-row-bar-container" class="chat-input-row-bar"> -->
+                                <div id="chat-context-preview-bar" class="chat-context-preview-bar hidden-node">
+                                    <div class="chat-context-preview-content" id="chat-context-preview-content"></div>
+                                    <button type="button" class="chat-context-close-btn" onclick="clearActiveChatComposerContext()" title="Cancel">✕</button>
+                                </div>
                                 
                                 <div id="chat-input-row-bar-container" class="chat-input-row-bar">
                                     <button class="attachment-btn" onclick="triggerMessageAttachedFileBrowserLink()">📎</button>

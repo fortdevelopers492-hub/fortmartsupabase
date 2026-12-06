@@ -41,7 +41,9 @@ let APP_STATE = {
     },
     activeChatTargetUserHash: null,
     selectedMessageNodesCollection: [],
-    fortAiActiveTaggedProductObject: null
+    fortAiActiveTaggedProductObject: null,
+    activeReplyToMessage: null,    
+    activeAttachedProduct: null,   
 };
 
 // Platform Default Core Mock Database Entities Baseline Arrays 
@@ -142,83 +144,6 @@ function administrativeSaveAndRefreshDisplay(activeProductId = null) {
     // Re-render open modal windows to accurately update contextual status layouts
     if (activeProductId) {
         launchComprehensiveProductSpecificationsExpandedModalView(activeProductId);
-    }
-}
-
-/**
- * Helper function to upload base64, data URLs, or File objects to Supabase Storage bucket 'user-avatars'
- * Fully safe for both file:/// and https:// protocols.
- */
-async function uploadAvatarToSupabaseStorage(fileOrBase64, filenamePrefix = 'avatar') {
-    if (!fileOrBase64) return "";
-    
-    const client = getSupabaseClient();
-    if (!client) {
-        console.error("Supabase client could not be initialized.");
-        return "";
-    }
-
-    let fileBody = fileOrBase64;
-
-    // Convert string inputs (Base64 / Data URLs) to Blob natively (works on file:/// and https://)
-    if (typeof fileOrBase64 === 'string') {
-        try {
-            let base64Data = fileOrBase64;
-            let contentType = 'image/png';
-
-            if (fileOrBase64.startsWith('data:')) {
-                const parts = fileOrBase64.split(';');
-                contentType = parts[0].replace('data:', '');
-                const base64Part = parts.find(p => p.startsWith('base64,'));
-                if (base64Part) {
-                    base64Data = base64Part.replace('base64,', '');
-                }
-            }
-
-            const byteCharacters = atob(base64Data);
-            const byteNumbers = new Array(byteCharacters.length);
-            for (let i = 0; i < byteCharacters.length; i++) {
-                byteNumbers[i] = byteCharacters.charCodeAt(i);
-            }
-            const byteArray = new Uint8Array(byteNumbers);
-            fileBody = new Blob([byteArray], { type: contentType });
-        } catch (err) {
-            console.error("Failed to parse base64 string:", err);
-            return "";
-        }
-    }
-    
-    const filePath = `avatars/${filenamePrefix}_${Date.now()}.png`;
-
-    try {
-        // Wrap the Supabase network call in a timeout promise (10 seconds max) 
-        const uploadPromise = client.storage
-            .from('user-avatars')
-            .upload(filePath, fileBody, {
-                contentType: 'image/png',
-                upsert: true
-            });
-
-        const timeoutPromise = new Promise((_, reject) => 
-            setTimeout(() => reject(new Error("Supabase storage upload timed out.")), 10000)
-        );
-
-        const { data: uploadData, error: uploadError } = await Promise.race([uploadPromise, timeoutPromise]);
-
-        if (uploadError) {
-            console.error("Supabase Storage Upload Error:", uploadError.message);
-            return "";
-        }
-
-        const { data: publicUrlData } = client.storage
-            .from('user-avatars')
-            .getPublicUrl(filePath);
-
-        return publicUrlData ? publicUrlData.publicUrl : "";
-
-    } catch (err) {
-        console.error("Upload process failed or timed out:", err.message);
-        return "";
     }
 }
 
@@ -387,7 +312,9 @@ async function hydrateProductsCacheFromSupabase() {
             name: item.name || item.title,
             info: item.info || item.description,
             coverPhoto: item.image_url || item.coverPhoto || "assets/placeholder-product.png",
-            clickCount: item.click_count || item.clicks || 0
+            clickCount: item.click_count || item.clicks || 0,
+            aiInfo: item.ai_info || item.aiInfo, 
+            country: item.country || 'Nigeria'
         }));
     }
 }
@@ -433,8 +360,14 @@ async function uploadChatAttachmentToSupabaseStorage(fileOrDataUrl, filename = '
         .from("chat-attachments")
         .getPublicUrl(filePath);
 
-    return publicUrlData ? publicUrlData.publicUrl : "";
+    const publicUrl = publicUrlData ? publicUrlData.publicUrl : "";
+    if (!publicUrl) return "";
+
+    const urlWithPath = new String(publicUrl);
+    urlWithPath.path = filePath;
+    return urlWithPath;
 }
+
 
 async function hydrateChatsFromSupabase() {
     const db = typeof getSupabaseClient === "function" ? getSupabaseClient() : null;
@@ -490,7 +423,9 @@ async function hydrateChatsFromSupabase() {
                     deletedBy: Array.isArray(m.deleted_by) ? m.deleted_by.map(String) : [],
                     isDeletedForAll: Boolean(m.is_deleted_for_all),
                     seenBy: Array.isArray(m.seen_by) ? m.seen_by.map(String) : [],
-                    seenAt: m.seen_at || null
+                    seenAt: m.seen_at || null,
+                    replyTo: m.reply_to || null,                 
+                    attachedProduct: m.attached_product || null, 
                 }));
 
             return {
@@ -511,6 +446,14 @@ async function hydrateChatsFromSupabase() {
     }
 }
  
+function parseJsonIfString(val, fallback = null) {
+    if (!val) return fallback;
+    if (typeof val === "string") {
+        try { return JSON.parse(val); } catch { return fallback; }
+    }
+    return val;
+}
+
 function mapRealtimeMessageRow(row) {
     return {
         mid: String(row.mid ?? row.id),
@@ -526,7 +469,9 @@ function mapRealtimeMessageRow(row) {
         deletedBy: Array.isArray(row.deleted_by) ? row.deleted_by.map(String) : [],
         isDeletedForAll: Boolean(row.is_deleted_for_all),
         seenBy: Array.isArray(row.seen_by) ? row.seen_by.map(String) : [],
-        seenAt: row.seen_at || null
+        seenAt: row.seen_at || null,
+        replyTo: parseJsonIfString(row.reply_to, null),
+        attachedProduct: parseJsonIfString(row.attached_product, null)
     };
 }
 
@@ -555,9 +500,16 @@ async function handleRealtimeMessageUpdate(row) {
         thread.messageLog.push(mapped);
     }
 
-    // If we are currently viewing this thread and didn't send this message, mark it seen
+    const isViewingThisThread =
+        APP_STATE.activeViewPage === "messages" &&
+        String(APP_STATE.activeChatTargetUserHash) === String(mapped.senderUid);
+
     if (mapped.senderUid !== currentUid) {
-        await syncSeenStatusForActiveThread(thread);
+        if (isViewingThisThread && typeof syncSeenStatusForActiveThread === "function") {
+            await syncSeenStatusForActiveThread(thread);
+        } else if (APP_STATE.activeViewPage === "messages" && typeof renderUserConversationsLogRoster === "function") {
+            renderUserConversationsLogRoster();
+        }
     }
 
     if (APP_STATE.activeViewPage === "messages") {
@@ -2409,7 +2361,7 @@ function renderMarketplaceProductsDisplayLoop() {
                 <div class="btn-group" style="margin-top:auto;">
                     ${product.isExternalAffiliateNodeFlag ?
                         `<button class="btn-gray" style="width:100%; font-size:0.8rem;" onclick="event.stopPropagation(); alert('Redirecting external processing pipelines traces safely to affiliate endpoints portals.')">Visit Merchant Channel Portal</button>` :
-                        `<button class="btn-blue" style="width:100%; font-size:0.8rem;" onclick="event.stopPropagation(); initialDirectMessageCommunicationPipelineSetup('${product.ownerUid}')">Message Seller</button>`
+                        `<button class="btn-blue" style="width:100%; font-size:0.8rem;" onclick="event.stopPropagation(); initialDirectMessageCommunicationPipelineSetup('${product.ownerUid}', '${product.pid}')">Message Seller</button>`
                     }
                 </div>
             </div>
@@ -2689,7 +2641,7 @@ function launchComprehensiveProductSpecificationsExpandedModalView(productIdToke
         `;
     } else {
         operationalActionControlsLayoutStringHTML = `
-            <button class="btn-blue full-width" onclick="initialDirectMessageCommunicationPipelineSetup('${targetedProductItemMatch.ownerUid}'); closeProductSpecificationOverlay();">💬 Message Seller</button>
+            <button class="btn-blue full-width" onclick="initialDirectMessageCommunicationPipelineSetup('${targetedProductItemMatch.ownerUid}', '${targetedProductItemMatch.pid}'); closeProductSpecificationOverlay();">💬 Message Seller</button>
         `;
     }
 
@@ -3029,6 +2981,21 @@ function escapeRosterHtml(value) {
         .replace(/"/g, "&quot;");
 }
 
+function getThreadUnreadCount(thread, currentUid) {
+    if (!thread || !Array.isArray(thread.messageLog) || !currentUid) return 0;
+    const uidStr = String(currentUid);
+
+    return thread.messageLog.filter(msg => {
+        if (!msg) return false;
+        if (msg.isDeletedForAll || msg.status === "failed") return false;
+        if (Array.isArray(msg.deletedBy) && msg.deletedBy.map(String).includes(uidStr)) return false;
+        if (String(msg.senderUid) === uidStr) return false;
+
+        const seenList = Array.isArray(msg.seenBy) ? msg.seenBy.map(String) : [];
+        return !seenList.includes(uidStr);
+    }).length;
+}
+
 function renderUserConversationsLogRoster() {
     const logContainerTargetNode = document.getElementById("chat-threads-target-list");
     if (!logContainerTargetNode) return;
@@ -3051,7 +3018,7 @@ function renderUserConversationsLogRoster() {
 
     const defaultAvatarSrc = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23718096'><path d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z'/></svg>";
 
-    // --- FEATURE: SPECIAL ADMIN BROADCAST CHANNEL CONTROLS ---
+    // --- SPECIAL ADMIN BROADCAST CHANNEL CONTROLS ---
     if (isAdmin) {
         const personalBroadcastNode = document.createElement("div");
         personalBroadcastNode.className = `chat-thread-roster-row broadcast-system-node ${APP_STATE.activeChatTargetUserHash === "broadcast_personal" ? "active" : ""}`;
@@ -3077,7 +3044,7 @@ function renderUserConversationsLogRoster() {
         `;
         logContainerTargetNode.appendChild(businessBroadcastNode);
     } else {
-        // --- FEATURE: PINNED FORT MART SUPPORT CARD FOR USERS ---
+        // --- PINNED FORT MART SUPPORT CARD FOR USERS ---
         const adminAccountRecord = usersList.find(
             u => u && (String(u.uid) === "admin" || String(u.id) === "admin")
         );
@@ -3088,6 +3055,10 @@ function renderUserConversationsLogRoster() {
             c.dynamicParticipants.map(String).includes(currentUid) &&
             c.dynamicParticipants.map(String).includes("admin")
         );
+
+        const adminUnreadCount = APP_STATE.activeChatTargetUserHash === "admin"
+            ? 0
+            : getThreadUnreadCount(adminThread, currentUid);
 
         let supportPreviewText = "Tap here to contact Fort Mart Support";
         if (adminThread && Array.isArray(adminThread.messageLog)) {
@@ -3106,19 +3077,24 @@ function renderUserConversationsLogRoster() {
             }
         }
 
+        const adminBadgeHTML = adminUnreadCount > 0
+            ? `<span class="chat-thread-unread-badge">${adminUnreadCount > 99 ? "99+" : adminUnreadCount}</span>`
+            : "";
+
         const pinnedSupportNode = document.createElement("div");
-        pinnedSupportNode.className = `chat-thread-roster-row pinned-support-node ${APP_STATE.activeChatTargetUserHash === "admin" ? "active" : ""}`;
+        pinnedSupportNode.className = `chat-thread-roster-row pinned-support-node ${APP_STATE.activeChatTargetUserHash === "admin" ? "active" : ""} ${adminUnreadCount > 0 ? "has-unread" : ""}`;
         pinnedSupportNode.style.cssText = "border-left: 4px solid #10B981; background: linear-gradient(90deg, rgba(30,58,138,0.06) 0%, rgba(16,185,129,0.06) 100%);";
         pinnedSupportNode.onclick = () => initialDirectMessageCommunicationPipelineSetup("admin");
-        pinnedSupportNode.innerHTML = `
+pinnedSupportNode.innerHTML = `
             <img src="${escapeRosterHtml(adminAvatarSrc)}" class="mini-profile-avatar circle-container" style="width:38px; height:38px;" alt="Fort Mart Support Avatar">
-            <div style="flex:1; overflow:hidden;">
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+            <div style="flex:1; overflow:hidden; ${adminUnreadCount > 0 ? "padding-right:32px;" : ""}">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
                     <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:800;">Fort Mart Support</h5>
                     <span style="font-size:0.65rem; background:#1E3A8A; color:#fff; padding:1px 6px; border-radius:4px; font-weight:700;">PINNED</span>
                 </div>
-                <p style="font-size:0.78rem; color:var(--fort-gray-slate); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(supportPreviewText)}</p>
+                <p style="font-size:0.78rem; color:${adminUnreadCount > 0 ? "var(--fort-blue-dark)" : "var(--fort-gray-slate)"}; font-weight:${adminUnreadCount > 0 ? "600" : "400"}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(supportPreviewText)}</p>
             </div>
+            ${adminBadgeHTML}
         `;
         logContainerTargetNode.appendChild(pinnedSupportNode);
     }
@@ -3126,11 +3102,9 @@ function renderUserConversationsLogRoster() {
     const computedMatchingDialoguesArray = chatsList.filter(c =>
         Array.isArray(c.dynamicParticipants) &&
         c.dynamicParticipants.map(String).includes(currentUid) &&
-        // Exclude 'admin' from the regular list for non-admin users since it's pinned at the top
         (isAdmin || !c.dynamicParticipants.map(String).includes("admin"))
     );
 
-    // --- FEATURE: RECENCY SORTING METHOD ---
     const getThreadSortScore = (threadInstance) => {
         const msgs = Array.isArray(threadInstance.messageLog) ? threadInstance.messageLog : [];
         if (msgs.length === 0) return 0;
@@ -3195,6 +3169,10 @@ function renderUserConversationsLogRoster() {
             if (!structuralLabelDisplayExpressionString.toLowerCase().includes(normalizedQuery)) return;
         }
 
+        const unreadCount = APP_STATE.activeChatTargetUserHash === resolvedUid
+            ? 0
+            : getThreadUnreadCount(thread, currentUid);
+
         const messageLog = Array.isArray(thread.messageLog) ? thread.messageLog : [];
         const validUserLog = messageLog.filter(
             msg => !Array.isArray(msg.deletedBy) || !msg.deletedBy.map(String).includes(currentUid)
@@ -3215,21 +3193,26 @@ function renderUserConversationsLogRoster() {
             }
         }
 
+        const badgeHTML = unreadCount > 0
+            ? `<span class="chat-thread-unread-badge">${unreadCount > 99 ? "99+" : unreadCount}</span>`
+            : "";
+
         const rowWrapperNodeElement = document.createElement("div");
-        rowWrapperNodeElement.className = `chat-thread-roster-row ${APP_STATE.activeChatTargetUserHash === resolvedUid ? "active" : ""}`;
+        rowWrapperNodeElement.className = `chat-thread-roster-row ${APP_STATE.activeChatTargetUserHash === resolvedUid ? "active" : ""} ${unreadCount > 0 ? "has-unread" : ""}`;
         rowWrapperNodeElement.onclick = () => activateMessengerConversationWorkspaceSessionBlock(resolvedUid);
         rowWrapperNodeElement.innerHTML = `
             <img src="${escapeRosterHtml((opposingAccountRecord && opposingAccountRecord.avatar) || defaultAvatarSrc)}" class="mini-profile-avatar circle-container" style="width:38px; height:38px;" alt="Avatar">
-            <div style="flex:1; overflow:hidden;">
-                <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:700;">${escapeRosterHtml(structuralLabelDisplayExpressionString)}</h5>
-                <p style="font-size:0.78rem; color:var(--fort-gray-slate); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(previewTextLineString)}</p>
+            <div style="flex:1; overflow:hidden; ${unreadCount > 0 ? "padding-right:32px;" : ""}">
+                <h5 style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--fort-blue-dark); font-weight:${unreadCount > 0 ? "800" : "700"};">${escapeRosterHtml(structuralLabelDisplayExpressionString)}</h5>
+                <p style="font-size:0.78rem; color:${unreadCount > 0 ? "var(--fort-blue-dark)" : "var(--fort-gray-slate)"}; font-weight:${unreadCount > 0 ? "600" : "400"}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${escapeRosterHtml(previewTextLineString)}</p>
             </div>
+            ${badgeHTML}
         `;
         logContainerTargetNode.appendChild(rowWrapperNodeElement);
     });
 }
 
-async function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerUidTokenKey) {
+async function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerUidTokenKey, attachedProductPid = null) {
     if (!APP_STATE?.currentUser) {
         if (typeof triggerAuthenticationModalSequence === "function") {
             triggerAuthenticationModalSequence();
@@ -3301,6 +3284,20 @@ async function initialDirectMessageCommunicationPipelineSetup(targetVendorOwnerU
     }
 
     APP_STATE.activeChatTargetUserHash = targetUid;
+
+    if (typeof clearActiveChatComposerContext === "function") {
+        clearActiveChatComposerContext();
+    }
+
+    if (attachedProductPid && typeof setChatProductAttachmentContext === "function") {
+        const matchedProduct = (SYSTEM_DATABASE?.products || []).find(
+            p => String(p.pid) === String(attachedProductPid)
+        );
+        if (matchedProduct) {
+            setChatProductAttachmentContext(matchedProduct);
+        }
+    }
+
     navigateToPage("messages");
     activateMessengerConversationWorkspaceSessionBlock(targetUid);
 }
@@ -3445,6 +3442,9 @@ function activateMessengerConversationWorkspaceSessionBlock(targetCounterpartyUi
 
         if (activeThread && currentUid) {
             markThreadMessagesAsSeen(activeThread, String(currentUid));
+            if (typeof renderUserConversationsLogRoster === "function") {
+                renderUserConversationsLogRoster();
+            }
         }
     }
 
@@ -3617,6 +3617,7 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
 
         const bubbleWrapperElementNode = document.createElement("div");
         bubbleWrapperElementNode.className = `chat-bubble-node rounded-rect ${outboundFlagCondition ? "outgoing-msg" : "incoming-msg"} ${failedTransmissionFlag ? "transmission-failed-node" : ""}`;
+        bubbleWrapperElementNode.setAttribute("data-message-mid", String(msg.mid));
 
         let dynamicTicksLayoutHTML = "";
         let bodyLayoutHTML = "";
@@ -3703,6 +3704,41 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
             bodyLayoutHTML = `<p style="word-break:break-word;">${safeText}</p>`;
         }
 
+        let quotedReplyHTML = "";
+        if (msg.replyTo && !msg.isDeletedForAll) {
+            const qMid = escapeText(msg.replyTo.mid || "");
+            const qSender = escapeText(msg.replyTo.senderName || "User");
+            const qText = escapeText(msg.replyTo.text || "");
+            quotedReplyHTML = `
+                <div class="msg-quoted-reply-box" onclick="event.stopPropagation(); scrollToQuotedChatMessage('${qMid}')">
+                    <div class="msg-quoted-sender">${qSender}</div>
+                    <div class="msg-quoted-snippet">${qText}</div>
+                </div>
+            `;
+        }
+
+        let attachedProductHTML = "";
+        if (msg.attachedProduct && !msg.isDeletedForAll) {
+            const pPid = escapeText(msg.attachedProduct.pid || "");
+            const pName = escapeText(msg.attachedProduct.name || "Product");
+            const pCurrency = escapeText(msg.attachedProduct.currency || "₦");
+            const pPrice = Number(msg.attachedProduct.price || 0).toLocaleString();
+            const pImg = isSafeMediaSrc(msg.attachedProduct.coverPhoto)
+                ? escapeText(msg.attachedProduct.coverPhoto)
+                : "assets/placeholder-product.png";
+
+            attachedProductHTML = `
+                <div class="msg-product-attachment-card" onclick="event.stopPropagation(); launchComprehensiveProductSpecificationsExpandedModalView('${pPid}')">
+                    <img src="${pImg}" alt="${pName}">
+                    <div class="msg-product-card-meta">
+                        <div class="msg-product-card-title">${pName}</div>
+                        <div class="msg-product-card-price">${pCurrency}${pPrice}</div>
+                        <div class="msg-product-card-cta">Tap to view product details →</div>
+                    </div>
+                </div>
+            `;
+        }
+
         let deleteForAllControlHTML = "";
         let retryControlHTML = "";
 
@@ -3717,6 +3753,7 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
             actionControlsMenuHTML = `
                 <div class="msg-hover-actions">
                     ${retryControlHTML}
+                    <button class="msg-action-btn" onclick="setChatReplyContext('${safeMid}')">↩️ Reply</button>
                     <button class="msg-action-btn" onclick="executeMessageTextCopyClipboard('${safeMid}')">📋 Copy</button>
                     ${downloadControlHTML}
                     <button class="msg-action-btn" style="color:#9b2c2c;" onclick="executeSelectedBubbleMessagePurge('${safeMid}')">🗑️ Delete</button>
@@ -3728,6 +3765,8 @@ function refreshMessengerActiveStreamBubblesDisplayList() {
         const formattedTimeLabel = escapeText(formatChatMessageTime(msg));
 
         bubbleWrapperElementNode.innerHTML = `
+            ${quotedReplyHTML}
+            ${attachedProductHTML}
             ${bodyLayoutHTML}
             <div class="msg-meta-row">
                 <span>${formattedTimeLabel}</span>
@@ -3831,10 +3870,16 @@ async function sendChatMessageDirect() {
         }
     }
 
+    // Capture active reply / product context before clearing
+    const replyPayload = APP_STATE.activeReplyToMessage ? { ...APP_STATE.activeReplyToMessage } : null;
+    const productPayload = APP_STATE.activeAttachedProduct ? { ...APP_STATE.activeAttachedProduct } : null;
+
     const generatedMessageInstance = {
         mid: "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
         senderUid: currentUidStr,
         text: enteredMessageTextString,
+        replyTo: replyPayload,
+        attachedProduct: productPayload,
         createdAt: nowIso,
         timestamp: formattedTimestamp,
         status: "sending"
@@ -3842,6 +3887,9 @@ async function sendChatMessageDirect() {
 
     operationalThreadRecordData.messageLog.push(generatedMessageInstance);
     textInputNodeElement.value = "";
+    if (typeof clearActiveChatComposerContext === "function") {
+        clearActiveChatComposerContext();
+    }
 
     if (typeof renderUserConversationsLogRoster === "function") {
         renderUserConversationsLogRoster();
@@ -3867,6 +3915,8 @@ async function sendChatMessageDirect() {
             chat_id: threadId,
             sender_uid: currentUidStr,
             text: enteredMessageTextString,
+            reply_to: replyPayload,
+            attached_product: productPayload,
             is_file: false,
             is_image: false,
             is_video: false,
@@ -4061,6 +4111,10 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
     const isImage = singleFileReference.type.startsWith("image/");
     const isVideo = singleFileReference.type.startsWith("video/");
 
+    // Capture active reply / product context before clearing
+    const replyPayload = APP_STATE?.activeReplyToMessage ? { ...APP_STATE.activeReplyToMessage } : null;
+    const productPayload = APP_STATE?.activeAttachedProduct ? { ...APP_STATE.activeAttachedProduct } : null;
+
     // Broadcast flow
     if (targetUid === "broadcast_personal" || targetUid === "broadcast_business") {
         const fileDataUrl = await new Promise((resolve, reject) => {
@@ -4075,8 +4129,14 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
                 isFile: true,
                 isImage,
                 isVideo,
-                fileData: fileDataUrl
+                fileData: fileDataUrl,
+                replyTo: replyPayload,
+                attachedProduct: productPayload
             });
+        }
+
+        if (typeof clearActiveChatComposerContext === "function") {
+            clearActiveChatComposerContext();
         }
         return;
     }
@@ -4152,6 +4212,8 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
         mid,
         senderUid: currentUid,
         text: singleFileReference.name,
+        replyTo: replyPayload,
+        attachedProduct: productPayload,
         isFile: true,
         isImage,
         isVideo,
@@ -4164,6 +4226,10 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
     };
 
     thread.messageLog.push(localMessage);
+
+    if (typeof clearActiveChatComposerContext === "function") {
+        clearActiveChatComposerContext();
+    }
     if (typeof renderUserConversationsLogRoster === "function") renderUserConversationsLogRoster();
     if (typeof refreshMessengerActiveStreamBubblesDisplayList === "function") refreshMessengerActiveStreamBubblesDisplayList();
 
@@ -4200,6 +4266,8 @@ async function handleMessageAttachedFileSelectionEvent(inputNodeContextElement) 
             chat_id: thread.chatId,
             sender_uid: currentUid,
             text: singleFileReference.name,
+            reply_to: replyPayload,
+            attached_product: productPayload,
             is_file: true,
             is_image: isImage,
             is_video: isVideo,
@@ -4530,7 +4598,6 @@ async function executeSelectedBubbleMessagePurgeForAll(messageIdentifierKey) {
     );
     if (!exactMessagePayloadMatch) return;
 
-    // Only the sender should be able to purge for all
     if (String(exactMessagePayloadMatch.senderUid) !== currentUid) {
         if (typeof showTopRightToast === "function") {
             showTopRightToast("You can only delete your own messages for everyone.", "info");
@@ -4539,7 +4606,11 @@ async function executeSelectedBubbleMessagePurgeForAll(messageIdentifierKey) {
     }
 
     const previousSnapshot = { ...exactMessagePayloadMatch };
-    const storageFilePath = exactMessagePayloadMatch.filePath || exactMessagePayloadMatch.file_path || null;
+    const candidateUrl = previousSnapshot.fileUrl || previousSnapshot.file_url || previousSnapshot.fileData || "";
+    const storageFilePath =
+        previousSnapshot.filePath ||
+        previousSnapshot.file_path ||
+        extractChatAttachmentPath(candidateUrl);
 
     // 1. Optimistically update local message state while keeping the log entry/index intact
     exactMessagePayloadMatch.text = "This message was deleted";
@@ -4597,14 +4668,19 @@ async function executeSelectedBubbleMessagePurgeForAll(messageIdentifierKey) {
         return;
     }
 
-    // 3. Optionally remove the attachment object from Supabase Storage
+    // 3. Remove the attachment object from Supabase Storage using filePath or fileUrl fallback
     if (storageFilePath && db.storage) {
-        const { error: storageErr } = await db.storage
+        const { data: removedFiles, error: storageErr } = await db.storage
             .from("chat-attachments")
             .remove([storageFilePath]);
+
         if (storageErr) {
-            console.warn("Message deleted for all, but failed to remove attachment file:", storageErr.message);
+            console.error("Failed to remove attachment from chat-attachments:", storageErr.message);
+        } else {
+            console.log("Removed attachment from chat-attachments:", removedFiles);
         }
+    } else {
+        console.warn("No storage file path could be resolved for message:", exactMessagePayloadMatch.mid);
     }
 
     if (typeof syncPlatformDatabaseStateToWebStorage === "function") {
@@ -5851,7 +5927,7 @@ function renderProfileEditWizardStepThreeFinalModificationInputLayout(targetFiel
 
         <div class="btn-group margin-top-md">
             <button onclick="closeActiveModalDirectly('auth-modal')" class="btn-gray">Cancel</button>
-            <button onclick="executeSaveProfileWizardModificationsToDatabase('${targetFieldNameStringTokenKey}')" class="btn-blue">Save Changes</button>
+            <button id="btn-save-profile-wizard" onclick="executeSaveProfileWizardModificationsToDatabase('${targetFieldNameStringTokenKey}')" class="btn-blue">Save Changes</button>
         </div>
     `;
 }
@@ -5863,99 +5939,132 @@ function renderProfileEditWizardStepThreeFinalModificationInputLayout(targetFiel
  */
 async function executeSaveProfileWizardModificationsToDatabase(targetFieldNameStringTokenKey) {
     const db = getSupabaseClient();
+    const saveBtn = document.getElementById("btn-save-profile-wizard");
+    const errorNode = document.getElementById("err-profile-step3-feedback");
+
     if (!db) {
         console.error("Supabase client is not ready yet.");
         return;
     }
 
-    const val1 = document.getElementById("profile-new-value-1").value.trim();
-    const errorNode = document.getElementById("err-profile-step3-feedback");
-    errorNode.classList.add("hidden-node");
-    
-    if (!val1) {
-        errorNode.innerText = "Field value cannot be blank.";
-        errorNode.classList.remove("hidden-node");
+    if (saveBtn && saveBtn.disabled) {
         return;
     }
 
-    // Handle avatar updates specifically via storage and database sync
-    if (targetFieldNameStringTokenKey === 'avatar') {
-        await updateProfileAvatar(val1);
-        closeActiveModalDirectly('auth-modal');
+    const val1 = document.getElementById("profile-new-value-1").value.trim();
+    if (errorNode) errorNode.classList.add("hidden-node");
+
+    if (!val1) {
+        if (errorNode) {
+            errorNode.innerText = "Field value cannot be blank.";
+            errorNode.classList.remove("hidden-node");
+        }
         return;
     }
 
     if (targetFieldNameStringTokenKey === 'secretKey') {
         const val2 = document.getElementById("profile-new-value-2").value.trim();
         if (val1 !== val2) {
-            errorNode.innerText = "Password mismatch discovered.";
-            errorNode.classList.remove("hidden-node");
+            if (errorNode) {
+                errorNode.innerText = "Password mismatch discovered.";
+                errorNode.classList.remove("hidden-node");
+            }
             return;
         }
-        if (val1.length < 6 || !/[A-Z]/.test(val1) || !/[a-z]/.test(val1) || !/[0-9]/.test(val1) || !/[^A-Za-z0-9]/.test(val1)) {
-            errorNode.innerText = "Password must have at least one uppercase letter, one lowercase letter, one symbol, one number and be at least six characters.";
-            errorNode.classList.remove("hidden-node");
+        if (
+            val1.length < 6 ||
+            !/[A-Z]/.test(val1) ||
+            !/[a-z]/.test(val1) ||
+            !/[0-9]/.test(val1) ||
+            !/[^A-Za-z0-9]/.test(val1)
+        ) {
+            if (errorNode) {
+                errorNode.innerText = "Password must have at least one uppercase letter, one lowercase letter, one symbol, one number and be at least six characters.";
+                errorNode.classList.remove("hidden-node");
+            }
             return;
         }
     }
 
-    // Map JavaScript property names to database column names
-    const fieldMapping = {
-        username: 'identity_name', // Fallback mapping support
-        identityName: 'identity_name',
-        businessName: 'business_name',
-        businessInfo: 'business_info',
-        dialingCode: 'dialing_code',
-        secretKey: 'secret_key',
-        avatar: 'avatar'
-    };
-
-    const dbColumn = fieldMapping[targetFieldNameStringTokenKey] || targetFieldNameStringTokenKey;
-    const updatePayload = {};
-    updatePayload[dbColumn] = val1;
-
-    // Overwrite and update fields in the Supabase 'users' table for active user uid using the local 'db' client
-    const { data: updatedRecord, error: updateError } = await db
-        .from('users')
-        .update(updatePayload)
-        .eq('uid', APP_STATE.currentUser.uid)
-        .select()
-        .single();
-
-    if (updateError) {
-        console.error("Error updating profile in Supabase:", updateError.message);
-        errorNode.innerText = "Update failed: " + updateError.message;
-        errorNode.classList.remove("hidden-node");
-        return;
+    // Lock and fade the save button immediately to prevent duplicate clicks/uploads
+    const originalBtnText = saveBtn ? saveBtn.innerText : "Save Changes";
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.classList.add("btn-faded");
+        saveBtn.innerText = targetFieldNameStringTokenKey === 'avatar' ? "Uploading..." : "Saving...";
     }
 
-    const updatedClientUser = {
-        ...updatedRecord,
-        identityName: updatedRecord.identity_name,
-        accountType: updatedRecord.account_type,
-        dialingCode: updatedRecord.dialing_code,
-        identifierText: updatedRecord.identifier_text,
-        secretKey: updatedRecord.secret_key,
-        businessName: updatedRecord.business_name,
-        businessInfo: updatedRecord.business_info
-    };
+    try {
+        if (targetFieldNameStringTokenKey === 'avatar') {
+            await updateProfileAvatar(val1);
+            return;
+        }
 
-    APP_STATE.currentUser = updatedClientUser;
+        const fieldMapping = {
+            username: 'identity_name',
+            identityName: 'identity_name',
+            businessName: 'business_name',
+            businessInfo: 'business_info',
+            dialingCode: 'dialing_code',
+            secretKey: 'secret_key',
+            avatar: 'avatar'
+        };
 
-    if (targetFieldNameStringTokenKey === 'secretKey') {
-        await notifyUserOfPasswordChange(
-            updatedClientUser.uid || updatedClientUser.id,
-            "changed via Profile Settings",
-            new Date()
-        );
+        const dbColumn = fieldMapping[targetFieldNameStringTokenKey] || targetFieldNameStringTokenKey;
+        const updatePayload = {};
+        updatePayload[dbColumn] = val1;
+
+        const { data: updatedRecord, error: updateError } = await db
+            .from('users')
+            .update(updatePayload)
+            .eq('uid', APP_STATE.currentUser.uid)
+            .select()
+            .single();
+
+        if (updateError) {
+            console.error("Error updating profile in Supabase:", updateError.message);
+            if (errorNode) {
+                errorNode.innerText = "Update failed: " + updateError.message;
+                errorNode.classList.remove("hidden-node");
+            }
+            return;
+        }
+
+        const updatedClientUser = {
+            ...updatedRecord,
+            identityName: updatedRecord.identity_name,
+            accountType: updatedRecord.account_type,
+            dialingCode: updatedRecord.dialing_code,
+            identifierText: updatedRecord.identifier_text,
+            secretKey: updatedRecord.secret_key,
+            businessName: updatedRecord.business_name,
+            businessInfo: updatedRecord.business_info
+        };
+
+        APP_STATE.currentUser = updatedClientUser;
+
+        if (targetFieldNameStringTokenKey === 'secretKey') {
+            await notifyUserOfPasswordChange(
+                updatedClientUser.uid || updatedClientUser.id,
+                "changed via Profile Settings",
+                new Date()
+            );
+        }
+
+        closeActiveModalDirectly('auth-modal');
+        if (typeof initializeProfileDetailsAccountManagementFieldsValues === "function") {
+            initializeProfileDetailsAccountManagementFieldsValues();
+        }
+
+        showTopRightToast("Profile updated successfully", "success");
+    } finally {
+        const currentBtn = document.getElementById("btn-save-profile-wizard");
+        if (currentBtn) {
+            currentBtn.disabled = false;
+            currentBtn.classList.remove("btn-faded");
+            currentBtn.innerText = originalBtnText;
+        }
     }
-
-    closeActiveModalDirectly('auth-modal');
-    if (typeof initializeProfileDetailsAccountManagementFieldsValues === "function") {
-        initializeProfileDetailsAccountManagementFieldsValues();
-    }
-
-    showTopRightToast("Profile updated successfully", "success");
 }
 
 function processProfileEditAvatarFileSelection() {
@@ -7879,28 +7988,8 @@ function executeDeletePlatformInventoryItemListingPostRecord(targetProductIdKeyV
             }
 
             // 2b. Remove associated image file from 'product-images' storage bucket
-            const imageUrl =
-                targetProduct.coverPhoto ||
-                targetProduct.image_url ||
-                targetProduct.imageUrl ||
-                targetProduct.image ||
-                "";
-            const storagePath =
-                imageUrl && typeof extractProductStoragePath === "function"
-                    ? extractProductStoragePath(imageUrl)
-                    : null;
-
-            if (storagePath && db.storage) {
-                const { error: storageDeleteError } = await db.storage
-                    .from("product-images")
-                    .remove([storagePath]);
-
-                if (storageDeleteError) {
-                    console.warn(
-                        "Product deleted, but failed to remove image from 'product-images' bucket:",
-                        storageDeleteError.message
-                    );
-                }
+            if (typeof deleteProductImageFromSupabaseStorage === "function") {
+                await deleteProductImageFromSupabaseStorage(db, targetProduct);
             }
         }
 
@@ -7980,6 +8069,10 @@ async function deleteProductRecord(productIdTokenKey) {
                     syncPlatformDatabaseStateToWebStorage();
                 }
                 return false;
+            }
+
+            if (existingProduct && typeof deleteProductImageFromSupabaseStorage === "function") {
+                await deleteProductImageFromSupabaseStorage(db, existingProduct);
             }
         } catch (err) {
             console.error("Error deleting product:", err.message);
@@ -9258,3 +9351,196 @@ document.addEventListener("visibilitychange", () => {
         syncSeenStatusForActiveThread(activeThread);
     }
 });
+
+function setChatReplyContext(messageIdentifierKey) {
+    if (!APP_STATE || !messageIdentifierKey) return;
+
+    const currentUid = String(APP_STATE?.currentUser?.uid || APP_STATE?.currentUser?.id || "").trim();
+    const targetUid = String(APP_STATE?.activeChatTargetUserHash || "").trim();
+    if (!currentUid || !targetUid) return;
+
+    const chats = Array.isArray(SYSTEM_DATABASE?.chats) ? SYSTEM_DATABASE.chats : [];
+    const thread = chats.find(c =>
+        Array.isArray(c?.dynamicParticipants) &&
+        c.dynamicParticipants.map(String).includes(currentUid) &&
+        c.dynamicParticipants.map(String).includes(targetUid)
+    );
+    if (!thread || !Array.isArray(thread.messageLog)) return;
+
+    const targetMid = String(messageIdentifierKey);
+    const msg = thread.messageLog.find(m => m && String(m.mid) === targetMid);
+    if (!msg || msg.isDeletedForAll) return;
+
+    const deletedByList = Array.isArray(msg.deletedBy) ? msg.deletedBy.map(String) : [];
+    if (deletedByList.includes(currentUid)) return;
+
+    const msgSenderUid = String(msg.senderUid ?? msg.sender_uid ?? "");
+    const users = Array.isArray(SYSTEM_DATABASE?.users) ? SYSTEM_DATABASE.users : [];
+    const senderUser = users.find(u => String(u?.uid || u?.id || "") === msgSenderUid);
+
+    const senderName = msgSenderUid === currentUid
+        ? "You"
+        : (senderUser?.businessName || senderUser?.identityName || senderUser?.name || "User");
+
+    const cleanText = String(msg.text ?? msg.body ?? "").trim();
+    let previewText = cleanText;
+
+    if (msg.isFile || msg.is_file) {
+        const label = cleanText || (msg.isImage || msg.is_image ? "Image" : (msg.isVideo || msg.is_video ? "Video" : "Attachment"));
+        if (msg.isImage || msg.is_image) {
+            previewText = `📷 Photo: ${label}`;
+        } else if (msg.isVideo || msg.is_video) {
+            previewText = `🎥 Video: ${label}`;
+        } else {
+            previewText = `📁 File: ${label}`;
+        }
+    } else if (!previewText) {
+        previewText = "Message";
+    }
+
+    APP_STATE.activeReplyToMessage = {
+        mid: String(msg.mid),
+        senderUid: msgSenderUid,
+        senderName,
+        text: previewText.slice(0, 120),
+        isFile: Boolean(msg.isFile || msg.is_file)
+    };
+
+    if (typeof renderActiveChatComposerContextBar === "function") {
+        renderActiveChatComposerContextBar();
+    }
+
+    const inputEl = document.getElementById("chat-text-input-field");
+    if (inputEl) {
+        inputEl.focus();
+    }
+}
+
+function setChatProductAttachmentContext(productObj) {
+    if (!productObj || !productObj.pid) {
+        APP_STATE.activeAttachedProduct = null;
+        renderActiveChatComposerContextBar();
+        return;
+    }
+
+    const currency = (APP_STATE?.currentUser?.country === "Nigeria") ? "₦" : "$";
+    APP_STATE.activeAttachedProduct = {
+        pid: String(productObj.pid),
+        name: String(productObj.name || "Product"),
+        price: Number(productObj.price) || 0,
+        coverPhoto: String(productObj.coverPhoto || productObj.image_url || ""),
+        currency
+    };
+
+    renderActiveChatComposerContextBar();
+}
+
+function clearActiveChatComposerContext() {
+    APP_STATE.activeReplyToMessage = null;
+    APP_STATE.activeAttachedProduct = null;
+    renderActiveChatComposerContextBar();
+}
+
+function renderActiveChatComposerContextBar() {
+    const bar = document.getElementById("chat-context-preview-bar");
+    const content = document.getElementById("chat-context-preview-content");
+    if (!bar || !content) return;
+
+    const replyObj = APP_STATE.activeReplyToMessage;
+    const prodObj = APP_STATE.activeAttachedProduct;
+
+    if (!replyObj && !prodObj) {
+        bar.classList.add("hidden-node");
+        content.innerHTML = "";
+        return;
+    }
+
+    const escapeFn = typeof escapeRosterHtml === "function"
+        ? escapeRosterHtml
+        : (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    let html = "";
+    if (prodObj) {
+        const thumb = prodObj.coverPhoto || "assets/placeholder-product.png";
+        html += `
+            <img src="${escapeFn(thumb)}" style="width:38px; height:38px; border-radius:6px; object-fit:cover;" alt="Product">
+            <div style="min-width:0; flex:1;">
+                <div style="font-size:0.72rem; font-weight:800; color:#0066ff;">🏷️ Product Inquiry</div>
+                <div style="font-size:0.82rem; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeFn(prodObj.name)} (${escapeFn(prodObj.currency)}${prodObj.price.toLocaleString()})</div>
+            </div>
+        `;
+    } else if (replyObj) {
+        html += `
+            <div style="min-width:0; flex:1;">
+                <div style="font-size:0.72rem; font-weight:800; color:#0066ff;">↩️ Replying to ${escapeFn(replyObj.senderName)}</div>
+                <div style="font-size:0.8rem; color:#4a5568; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeFn(replyObj.text)}</div>
+            </div>
+        `;
+    }
+
+    content.innerHTML = html;
+    bar.classList.remove("hidden-node");
+}
+
+function scrollToQuotedChatMessage(targetMid) {
+    if (!targetMid) return;
+    const targetBubble = document.querySelector(`[data-message-mid="${CSS.escape(String(targetMid))}"]`);
+    if (!targetBubble) return;
+
+    targetBubble.scrollIntoView({ behavior: "smooth", block: "center" });
+    targetBubble.classList.add("chat-bubble-highlight-flash");
+    setTimeout(() => targetBubble.classList.remove("chat-bubble-highlight-flash"), 1400);
+}
+
+function extractChatAttachmentPath(fileUrl) {
+    if (!fileUrl || typeof fileUrl !== "string") return null;
+    const marker = "/object/public/chat-attachments/";
+    const idx = fileUrl.indexOf(marker);
+    if (idx === -1) return null;
+    return decodeURIComponent(fileUrl.slice(idx + marker.length).split("?")[0]);
+}
+
+function resolveProductImageStoragePath(product) {
+    if (!product || typeof product !== "object") return null;
+
+    const directPath = product.imagePath || product.image_path || product.storagePath || product.storage_path;
+    if (directPath && typeof directPath === "string") {
+        return directPath.replace(/^\/+/, "");
+    }
+
+    const rawUrl = product.coverPhoto || product.image_url || product.imageUrl || product.image || "";
+    if (!rawUrl || typeof rawUrl !== "string") return null;
+
+    if (typeof extractProductStoragePath === "function") {
+        const extracted = extractProductStoragePath(rawUrl);
+        if (extracted) return extracted;
+    }
+
+    try {
+        const parsed = new URL(rawUrl);
+        const match = parsed.pathname.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/product-images\/(.+)$/);
+        if (match && match[1]) {
+            return decodeURIComponent(match[1]);
+        }
+    } catch {
+        // Ignore invalid URL strings
+    }
+
+    return null;
+}
+
+async function deleteProductImageFromSupabaseStorage(db, product) {
+    const storagePath = resolveProductImageStoragePath(product);
+    if (!db || !db.storage || !storagePath) return false;
+
+    const { error } = await db.storage
+        .from("product-images")
+        .remove([storagePath]);
+
+    if (error) {
+        console.warn("Failed to delete product image from 'product-images' bucket:", error.message);
+        return false;
+    }
+
+    return true;
+}
